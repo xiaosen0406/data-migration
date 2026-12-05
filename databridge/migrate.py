@@ -1,0 +1,251 @@
+"""Migration execution for DataBridge: database -> database, in batches.
+
+Reads the source with a server-side cursor in batches, applies the plan's
+transforms, writes to the target, and validates the result with row counts,
+per-column null counts, and a SHA-256 checksum over canonicalized rows.
+Rows that fail conversion are rejected with a reason instead of aborting
+the whole migration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime
+
+from .connectors import Database, type_family
+
+BATCH_SIZE = 500
+MAX_STORED_REJECTS = 100
+
+_DATE_FORMATS = [
+    "%Y-%m-%d", "%Y/%m/%d", "%d.%m.%Y", "%d-%m-%Y",
+    "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%b %d %Y",
+    "%d/%m/%Y", "%m/%d/%Y",
+]
+_DATETIME_FORMATS = [
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M",
+    "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M",
+    "%b %d %Y %H:%M", "%B %d, %Y %H:%M", "%d %b %Y %H:%M",
+]
+_TRUE_WORDS = {"true", "yes", "y", "t", "1"}
+_FALSE_WORDS = {"false", "no", "n", "f", "0"}
+
+
+class TransformError(ValueError):
+    pass
+
+
+def _parse_date(value: str) -> str:
+    text = value.strip()
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    # A datetime string landing in a DATE column: keep the date part.
+    for fmt in _DATETIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    raise TransformError(f"unrecognized date format: {value!r}")
+
+
+def _parse_datetime(value: str) -> str:
+    text = value.strip()
+    for fmt in _DATETIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d 00:00:00")
+        except ValueError:
+            continue
+    raise TransformError(f"unrecognized datetime format: {value!r}")
+
+
+def apply_transforms(value, transforms: list[str]):
+    """Apply a column's transform chain. Raises TransformError on bad data."""
+    for name in transforms:
+        if value is None:
+            return None
+        if name == "trim":
+            value = str(value).strip()
+        elif name == "lower":
+            value = str(value).lower()
+        elif name == "upper":
+            value = str(value).upper()
+        elif name == "null_if_empty":
+            if isinstance(value, str) and value.strip() == "":
+                return None
+        elif name == "to_int":
+            text = str(value).replace(",", "").strip()
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    as_float = float(text)
+                except ValueError:
+                    raise TransformError(f"cannot convert {value!r} to integer")
+                if as_float != int(as_float):
+                    raise TransformError(f"cannot convert {value!r} to integer")
+                value = int(as_float)
+        elif name == "to_float":
+            text = str(value).replace(",", "").replace("$", "").strip()
+            try:
+                value = float(text)
+            except ValueError:
+                raise TransformError(f"cannot convert {value!r} to number")
+        elif name == "to_bool":
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)):
+                value = bool(value)
+            else:
+                word = str(value).strip().lower()
+                if word in _TRUE_WORDS:
+                    value = True
+                elif word in _FALSE_WORDS:
+                    value = False
+                else:
+                    raise TransformError(f"cannot convert {value!r} to boolean")
+        elif name == "parse_date":
+            value = value if not isinstance(value, str) else _parse_date(value)
+            if hasattr(value, "strftime"):
+                value = value.strftime("%Y-%m-%d")
+        elif name == "parse_datetime":
+            value = value if not isinstance(value, str) else _parse_datetime(value)
+            if hasattr(value, "strftime"):
+                value = value.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            raise TransformError(f"unknown transform: {name}")
+    return value
+
+
+def _canonical(value, family: str) -> str:
+    if value is None:
+        return "<NULL>"
+    if family == "bool":
+        return "1" if value in (True, 1, "1", "true", "True") else "0"
+    if isinstance(value, float):
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d %H:%M:%S") if family == "datetime" else value.strftime("%Y-%m-%d")
+    return str(value)
+
+
+def checksum_rows(rows: list[tuple], families: list[str]) -> str:
+    canonical = sorted(
+        "|".join(_canonical(v, families[i]) for i, v in enumerate(row)) for row in rows
+    )
+    return hashlib.sha256("\n".join(canonical).encode()).hexdigest()
+
+
+def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None = None,
+            batch_size: int = BATCH_SIZE) -> dict:
+    src_str = source_conn or plan["source"]["connection"]
+    tgt_str = target_conn or plan["target"]["connection"]
+    report = {
+        "source": src_str,
+        "target": tgt_str,
+        "plan_mode": plan.get("mode"),
+        "tables": [],
+    }
+
+    with Database(src_str) as src, Database(tgt_str) as tgt:
+        for table_plan in plan["tables"]:
+            report["tables"].append(_migrate_table(src, tgt, table_plan, batch_size))
+    return report
+
+
+def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: int) -> dict:
+    src_table = table_plan["source_table"]
+    tgt_table = table_plan["target_table"]
+    mappings = table_plan["columns"]
+    tgt_columns = table_plan["target_columns"]
+    tgt_meta = {c["name"]: c for c in tgt_columns}
+    families = [type_family(tgt_meta[m["target"]]["type"]) for m in mappings]
+
+    tgt.create_table_if_missing(tgt_table, tgt_columns)
+
+    src_cols = ", ".join(src.quote(m["source"]) for m in mappings)
+    tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
+    placeholders = ", ".join([tgt.placeholder] * len(mappings))
+    insert_sql = f"INSERT INTO {tgt.quote(tgt_table)} ({tgt_cols}) VALUES ({placeholders})"
+
+    rows_read = rows_written = 0
+    rejects: list[dict] = []
+    accepted_rows: list[tuple] = []
+
+    cursor = src.execute(f"SELECT {src_cols} FROM {src.quote(src_table)}")
+    while True:
+        batch = cursor.fetchmany(batch_size)
+        if not batch:
+            break
+        out_batch = []
+        for raw in batch:
+            rows_read += 1
+            try:
+                converted = tuple(
+                    apply_transforms(raw[i], m.get("transforms", []))
+                    for i, m in enumerate(mappings)
+                )
+                for i, m in enumerate(mappings):
+                    meta = tgt_meta[m["target"]]
+                    if converted[i] is None and meta.get("nullable") is False:
+                        raise TransformError(f"column {m['target']} must not be NULL")
+            except TransformError as exc:
+                if len(rejects) < MAX_STORED_REJECTS:
+                    rejects.append({"source_row": list(raw), "reason": str(exc)})
+                continue
+            out_batch.append(converted)
+            accepted_rows.append(converted)
+        if out_batch:
+            tgt_cursor = tgt._conn.cursor()
+            tgt_cursor.executemany(insert_sql, out_batch)
+            rows_written += len(out_batch)
+    tgt.commit()
+
+    # Validation: read the target back and compare counts + checksum.
+    target_rows = tgt.query(f"SELECT {tgt_cols} FROM {tgt.quote(tgt_table)}")
+    expected_checksum = checksum_rows(accepted_rows, families)
+    actual_checksum = checksum_rows(target_rows, families)
+
+    null_counts = {}
+    for i, m in enumerate(mappings):
+        null_counts[m["target"]] = sum(1 for r in target_rows if r[i] is None)
+
+    return {
+        "source_table": src_table,
+        "target_table": tgt_table,
+        "rows_read": rows_read,
+        "rows_written": rows_written,
+        "rows_rejected": rows_read - rows_written,
+        "rejects": rejects,
+        "target_row_count": len(target_rows),
+        "target_null_counts": null_counts,
+        "checksum_expected": expected_checksum,
+        "checksum_actual": actual_checksum,
+        "checksum_match": expected_checksum == actual_checksum,
+    }
+
+
+def format_report(report: dict) -> list[str]:
+    lines = [f"Migration: {report['source']} -> {report['target']} (plan mode: {report['plan_mode']})"]
+    for t in report["tables"]:
+        lines.append("")
+        lines.append(f"Table {t['source_table']} -> {t['target_table']}")
+        lines.append(
+            f"  rows read {t['rows_read']}, written {t['rows_written']}, "
+            f"rejected {t['rows_rejected']}"
+        )
+        for r in t["rejects"]:
+            lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
+        nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())
+        lines.append(f"  target null counts: {nulls}")
+        lines.append(f"  checksum expected {t['checksum_expected'][:16]}...")
+        lines.append(f"  checksum actual   {t['checksum_actual'][:16]}...")
+        lines.append(f"  checksum match: {'YES' if t['checksum_match'] else 'NO'}")
+    return lines

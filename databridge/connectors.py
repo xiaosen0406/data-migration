@@ -1,0 +1,285 @@
+"""Database connectors for DataBridge.
+
+Everything goes through Python's DB-API 2.0, so adding a database means
+adding one small dialect branch here, not a new code path elsewhere.
+
+Connection strings:
+    sqlite:///path/to/file.db        (stdlib sqlite3, works out of the box)
+    mysql://user:pass@host:3306/db  (requires: pip install pymysql)
+    postgresql://user:pass@host/db  (requires: pip install psycopg)
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from urllib.parse import unquote, urlparse
+
+
+class DriverMissingError(RuntimeError):
+    pass
+
+
+class Database:
+    """A thin wrapper around a DB-API 2.0 connection with dialect helpers."""
+
+    def __init__(self, conn_str: str):
+        self.conn_str = conn_str
+        self.dialect, self._conn = self._open(conn_str)
+        # DB-API paramstyles: sqlite3 uses "?", pymysql/psycopg use "%s".
+        self.placeholder = "?" if self.dialect == "sqlite" else "%s"
+
+    # -- connection handling -------------------------------------------------
+
+    @staticmethod
+    def _open(conn_str: str):
+        parsed = urlparse(conn_str)
+        scheme = parsed.scheme.lower()
+
+        if scheme == "sqlite":
+            # sqlite:///relative.db  ->  relative.db
+            # sqlite:////abs/path.db ->  /abs/path.db
+            path = conn_str[len("sqlite://"):]
+            if path.startswith("/") and not conn_str.startswith("sqlite:////"):
+                path = path[1:]
+            if not path:
+                raise ValueError(f"Invalid SQLite connection string: {conn_str!r}")
+            return "sqlite", sqlite3.connect(path)
+
+        if scheme == "mysql":
+            try:
+                import pymysql
+            except ImportError as exc:
+                raise DriverMissingError(
+                    "MySQL support requires the pymysql driver. "
+                    "Install it with: pip install pymysql"
+                ) from exc
+            return "mysql", pymysql.connect(
+                host=parsed.hostname or "localhost",
+                port=parsed.port or 3306,
+                user=unquote(parsed.username or ""),
+                password=unquote(parsed.password or ""),
+                database=parsed.path.lstrip("/"),
+                autocommit=True,
+            )
+
+        if scheme in ("postgresql", "postgres"):
+            try:
+                import psycopg
+            except ImportError:
+                try:
+                    import psycopg2 as psycopg  # type: ignore[no-redef]
+                except ImportError as exc:
+                    raise DriverMissingError(
+                        "PostgreSQL support requires the psycopg driver. "
+                        "Install it with: pip install psycopg"
+                    ) from exc
+            conn = psycopg.connect(
+                host=parsed.hostname or "localhost",
+                port=parsed.port or 5432,
+                user=unquote(parsed.username or ""),
+                password=unquote(parsed.password or ""),
+                dbname=parsed.path.lstrip("/"),
+            )
+            conn.autocommit = True
+            return "postgresql", conn
+
+        raise ValueError(
+            f"Unsupported connection string scheme {scheme!r}. "
+            "Use sqlite:///, mysql:// or postgresql://"
+        )
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # -- dialect helpers ------------------------------------------------------
+
+    def quote(self, identifier: str) -> str:
+        if self.dialect == "mysql":
+            return "`" + identifier.replace("`", "``") + "`"
+        return '"' + identifier.replace('"', '""') + '"'
+
+    def execute(self, sql: str, params=()):
+        cur = self._conn.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def query(self, sql: str, params=()) -> list[tuple]:
+        return self.execute(sql, params).fetchall()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    # -- catalog inspection ---------------------------------------------------
+
+    def list_tables(self) -> list[str]:
+        if self.dialect == "sqlite":
+            rows = self.query(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        elif self.dialect == "mysql":
+            rows = self.query(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() ORDER BY table_name"
+            )
+        else:  # postgresql
+            rows = self.query(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+                "ORDER BY table_name"
+            )
+        return [r[0] for r in rows]
+
+    def table_columns(self, table: str) -> list[dict]:
+        if self.dialect == "sqlite":
+            rows = self.query(f"PRAGMA table_info({self.quote(table)})")
+            return [
+                {
+                    "name": r[1],
+                    "declared_type": (r[2] or "TEXT").upper(),
+                    "nullable": not bool(r[3]),
+                    "pk": bool(r[5]),
+                }
+                for r in rows
+            ]
+        rows = self.query(
+            "SELECT column_name, data_type, is_nullable, "
+            "COALESCE(character_maximum_length, 0) "
+            "FROM information_schema.columns "
+            f"WHERE table_name = {self.placeholder} "
+            + (
+                "AND table_schema = DATABASE() "
+                if self.dialect == "mysql"
+                else "AND table_schema = current_schema() "
+            )
+            + "ORDER BY ordinal_position",
+            (table,),
+        )
+        pk_rows = self.query(
+            "SELECT column_name FROM information_schema.key_column_usage "
+            f"WHERE table_name = {self.placeholder} AND constraint_name = 'PRIMARY'"
+            if self.dialect == "mysql"
+            else "SELECT a.attname FROM pg_index i "
+            "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+            f"WHERE i.indrelid = {self.placeholder}::regclass AND i.indisprimary",
+            (table,),
+        )
+        pks = {r[0] for r in pk_rows}
+        return [
+            {
+                "name": r[0],
+                "declared_type": (r[1] or "text").upper(),
+                "nullable": r[2] == "YES",
+                "pk": r[0] in pks,
+            }
+            for r in rows
+        ]
+
+    def table_profile(self, table: str, sample_limit: int = 100) -> dict:
+        """Row count, per-column null counts and sample values for one table."""
+        columns = self.table_columns(table)
+        col_names = [c["name"] for c in columns]
+        q = self.quote
+
+        null_exprs = ", ".join(
+            f"SUM(CASE WHEN {q(c)} IS NULL THEN 1 ELSE 0 END)" for c in col_names
+        )
+        stats = self.query(
+            f"SELECT COUNT(*), {null_exprs} FROM {q(table)}"
+        )[0]
+        row_count = stats[0]
+        null_counts = {c: (stats[i + 1] or 0) for i, c in enumerate(col_names)}
+
+        select_cols = ", ".join(q(c) for c in col_names)
+        sample_rows = self.query(
+            f"SELECT {select_cols} FROM {q(table)} LIMIT {int(sample_limit)}"
+        )
+        samples: dict[str, list] = {c: [] for c in col_names}
+        for row in sample_rows:
+            for i, c in enumerate(col_names):
+                if row[i] is not None and len(samples[c]) < 8:
+                    samples[c].append(row[i])
+
+        for col in columns:
+            col["family"] = type_family(col["declared_type"])
+            col["null_count"] = int(null_counts[col["name"]])
+            col["samples"] = samples[col["name"]]
+
+        return {"name": table, "row_count": int(row_count), "columns": columns}
+
+    def inspect(self) -> dict:
+        """Full catalog profile of the database."""
+        return {
+            "connection": self.conn_str,
+            "dialect": self.dialect,
+            "tables": [self.table_profile(t) for t in self.list_tables()],
+        }
+
+    # -- DDL ------------------------------------------------------------------
+
+    def create_table_if_missing(self, table: str, columns: list[dict]) -> None:
+        q = self.quote
+        defs = []
+        for col in columns:
+            sql_type = sql_type_for(self.dialect, col.get("type") or col.get("declared_type", "TEXT"))
+            piece = f"{q(col['name'])} {sql_type}"
+            if col.get("pk"):
+                piece += " PRIMARY KEY"
+            elif col.get("nullable") is False:
+                piece += " NOT NULL"
+            defs.append(piece)
+        self.execute(f"CREATE TABLE IF NOT EXISTS {q(table)} ({', '.join(defs)})")
+        self.commit()
+
+
+# -- type helpers ---------------------------------------------------------------
+
+_INT_TYPES = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "SERIAL", "BIGSERIAL"}
+_FLOAT_TYPES = {"REAL", "FLOAT", "DOUBLE", "DOUBLE PRECISION", "DECIMAL", "NUMERIC", "MONEY"}
+_BOOL_TYPES = {"BOOLEAN", "BOOL"}
+_DATE_TYPES = {"DATE"}
+_DATETIME_TYPES = {"DATETIME", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE"}
+
+
+def type_family(declared_type: str) -> str:
+    """Map a declared SQL type to a coarse family: int/float/bool/date/datetime/text/blob."""
+    t = (declared_type or "TEXT").upper().strip()
+    base = t.split("(")[0].strip()
+    if base in _INT_TYPES or base.endswith("INT"):
+        return "int"
+    if base in _FLOAT_TYPES:
+        return "float"
+    if base in _BOOL_TYPES:
+        return "bool"
+    if base in _DATE_TYPES:
+        return "date"
+    if base in _DATETIME_TYPES or base.startswith("TIMESTAMP"):
+        return "datetime"
+    if "BLOB" in base or "BYTEA" in base:
+        return "blob"
+    return "text"
+
+
+def sql_type_for(dialect: str, declared_type: str) -> str:
+    """Translate a type from a plan/schema into the target dialect's spelling."""
+    family = type_family(declared_type)
+    if dialect == "sqlite":
+        return {
+            "int": "INTEGER", "float": "REAL", "bool": "BOOLEAN",
+            "date": "DATE", "datetime": "DATETIME", "text": "TEXT", "blob": "BLOB",
+        }[family]
+    if dialect == "mysql":
+        return {
+            "int": "BIGINT", "float": "DOUBLE", "bool": "BOOLEAN",
+            "date": "DATE", "datetime": "DATETIME", "text": "TEXT", "blob": "BLOB",
+        }[family]
+    return {  # postgresql
+        "int": "BIGINT", "float": "DOUBLE PRECISION", "bool": "BOOLEAN",
+        "date": "DATE", "datetime": "TIMESTAMP", "text": "TEXT", "blob": "BYTEA",
+    }[family]
