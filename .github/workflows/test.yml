@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run test suite (SQLite pipeline + Grok mode against a mock API)
+        run: python tests/test_databridge.py
+      - name: Run the 60-second demo end to end
+        run: |
+          python demo/make_demo_db.py
+          python -m databridge inspect sqlite:///demo/source.db
+          python -m databridge plan --from sqlite:///demo/source.db --to sqlite:///demo/target.db --out demo/plan.json
+          python -m databridge migrate --plan demo/plan.json
