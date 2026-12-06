@@ -184,6 +184,98 @@ def test_grok_mode_against_mock_api():
         assert by_table["orders"]["checksum_match"] is True
 
 
+def _build_demo_plan(tmpdir: str):
+    src = os.path.join(tmpdir, "source.db")
+    tgt = os.path.join(tmpdir, "target.db")
+    make_demo_db.make_source(src)
+    make_demo_db.make_target(tgt)
+    with Database(f"sqlite:///{src}") as db:
+        src_profile = db.inspect()
+    with Database(f"sqlite:///{tgt}") as db:
+        tgt_profile = db.inspect()
+    return build_plan_rules(src_profile, tgt_profile), src, tgt
+
+
+def test_dry_run_writes_nothing_and_reports_rejects():
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, _, tgt = _build_demo_plan(tmp)
+        dry = migrate(plan, dry_run=True)
+        assert dry["dry_run"] is True
+        by_table = {t["target_table"]: t for t in dry["tables"]}
+        assert by_table["users"]["rows_read"] == 12
+        assert by_table["users"]["rows_written"] == 0
+        assert by_table["users"]["rows_would_write"] == 11
+        assert by_table["users"]["rows_rejected"] == 1  # age = "unknown"
+        assert by_table["orders"]["rows_would_write"] == 15
+        assert by_table["orders"]["rows_rejected"] == 1  # qty = "two"
+        assert by_table["users"]["checksum_match"] is None
+        assert by_table["users"]["checksum_actual"] is None
+        assert by_table["users"]["target_row_count"] is None
+        assert by_table["users"]["target_null_counts"]["age"] == 1
+
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+        conn.close()
+
+        # The dry run's expected checksum is the real migration's.
+        real = migrate(plan)
+        real_by_table = {t["target_table"]: t for t in real["tables"]}
+        assert real["dry_run"] is False
+        assert by_table["users"]["checksum_expected"] == real_by_table["users"]["checksum_expected"]
+        assert by_table["orders"]["checksum_expected"] == real_by_table["orders"]["checksum_expected"]
+        assert real_by_table["users"]["rows_would_write"] == real_by_table["users"]["rows_written"]
+
+
+def test_dry_run_without_target_connection():
+    """A schema-file plan (no target connection yet) can still be
+    pre-flighted: the dry run must not try to open a target database."""
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, _, _ = _build_demo_plan(tmp)
+        plan["target"]["connection"] = None
+        dry = migrate(plan, dry_run=True)
+        by_table = {t["target_table"]: t for t in dry["tables"]}
+        assert by_table["users"]["rows_would_write"] == 11
+        assert by_table["orders"]["rows_would_write"] == 15
+        assert dry["target"] is None
+
+
+def test_cli_dry_run_exit_codes():
+    from databridge.cli import main as cli_main
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, src, tgt = _build_demo_plan(tmp)
+        plan_path = os.path.join(tmp, "plan.json")
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+
+        # Demo data has two unconvertible rows: pre-flight must fail.
+        assert cli_main(["migrate", "--plan", plan_path, "--dry-run"]) == 1
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        conn.close()
+
+        # Fix the two bad values in the source: pre-flight passes,
+        # still without writing anything.
+        conn = sqlite3.connect(src)
+        conn.execute("UPDATE users SET user_age = '30' WHERE user_age = 'unknown'")
+        conn.execute("UPDATE orders SET qty = '2' WHERE qty = 'two'")
+        conn.commit()
+        conn.close()
+        assert cli_main(["migrate", "--plan", plan_path, "--dry-run"]) == 0
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        conn.close()
+
+        # Schema-file plan (no target connection): dry run still works,
+        # a real run is refused with exit code 2.
+        plan["target"]["connection"] = None
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        assert cli_main(["migrate", "--plan", plan_path, "--dry-run"]) == 0
+        assert cli_main(["migrate", "--plan", plan_path]) == 2
+
+
 if __name__ == "__main__":
     test_inspect_profiles_live_database()
     print("PASS test_inspect_profiles_live_database")
@@ -193,4 +285,10 @@ if __name__ == "__main__":
     print("PASS test_migrate_counts_conversions_and_checksums")
     test_grok_mode_against_mock_api()
     print("PASS test_grok_mode_against_mock_api")
+    test_dry_run_writes_nothing_and_reports_rejects()
+    print("PASS test_dry_run_writes_nothing_and_reports_rejects")
+    test_dry_run_without_target_connection()
+    print("PASS test_dry_run_without_target_connection")
+    test_cli_dry_run_exit_codes()
+    print("PASS test_cli_dry_run_exit_codes")
     print("\nAll DataBridge tests passed.")
