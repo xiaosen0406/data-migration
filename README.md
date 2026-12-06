@@ -43,6 +43,10 @@ python -m databridge plan --from sqlite:///demo/source.db \
 
 # 4. Copy the data, database to database, with validation
 python -m databridge migrate --plan demo/plan.json
+
+# Optional pre-flight: convert and validate everything, write nothing.
+# Exits 1 because the demo data has two unconvertible rows — that's the point.
+python -m databridge migrate --plan demo/plan.json --dry-run
 ```
 
 Real output (rule-based mode; set `XAI_API_KEY` for Grok mode — same plan
@@ -167,6 +171,11 @@ inspect  ->  plan  ->  migrate
   unconvertible rows with reasons instead of aborting, and emits a
   validation report (row counts, null counts, expected-vs-actual SHA-256
   checksums). Non-zero exit code if any checksum mismatches.
+  `--dry-run` pre-flights the same plan: every row is converted and
+  validated and the report shows would-write counts, rejects, and the
+  expected checksum, but nothing is written to the target — it works
+  even before the target exists (schema-file plans). Dry-run exit code
+  is 1 if any row would be rejected, 0 if the data is clean.
 
 Everything runs on Python's DB-API 2.0, so each database is one small
 dialect branch (`databridge/connectors.py`), not a new code path.
@@ -200,7 +209,10 @@ NULL), and checksum equality. A fourth test exercises **Grok mode
 end-to-end against a local mock of the chat-completions API** — fenced
 JSON, a hallucinated column, an unknown transform and a duplicate target
 in the model reply are all cleaned up before migrating — so the Grok code
-path is covered without needing a live key in CI. GitHub Actions runs the
+path is covered without needing a live key in CI. Three more tests cover
+`--dry-run`: it writes nothing, reports the same rejects and expected
+checksums as a real run, works with no target connection, and its CLI
+exit codes (1 with rejects, 0 when clean). GitHub Actions runs the
 suite plus the full demo on Python 3.10 and 3.12 (`.github/workflows/test.yml`).
 All passing.
 
