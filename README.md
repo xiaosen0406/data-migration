@@ -23,7 +23,8 @@ cents of mapping, and the transfer itself is free.
   casing), rejects unconvertible rows with reasons, and proves the result
   with SHA-256 checksums.
 - Status: early MVP (v0.1.0), built in public. Pipeline verified end-to-end
-  on SQLite with passing tests; see *Limitations* for what's not proven yet.
+  on SQLite and on a real PostgreSQL 16 server (see *Tests*); MySQL is
+  implemented but not yet proven against a live server — see *Limitations*.
 
 ## Quickstart (60 seconds)
 
@@ -197,10 +198,13 @@ dialect branch (`databridge/connectors.py`), not a new code path.
 ```
 sqlite:///path/to/file.db
 mysql://user:password@host:3306/database     # pip install pymysql
-postgresql://user:password@host:5432/db      # pip install psycopg
+postgresql://user:password@host:5432/db      # pip install psycopg (psycopg2 also works)
 ```
 
-Missing drivers produce a clear install hint, not a traceback.
+Missing drivers produce a clear install hint, not a traceback. Unreachable
+servers and rejected data (constraint violations, values that don't fit the
+target column) likewise produce a one-line error and exit code 2, with
+nothing committed for the affected table.
 
 ### Transforms
 
@@ -233,9 +237,30 @@ GitHub Actions runs the
 suite plus the full demo on Python 3.10 and 3.12 (`.github/workflows/test.yml`).
 All passing.
 
+PostgreSQL has its own integration suite against a **real server**:
+
+```bash
+pip install "psycopg[binary]"
+DATABRIDGE_TEST_PG_DSN=postgresql://postgres:postgres@localhost:5432/postgres \
+    python tests/test_postgres.py
+```
+
+Without the env var it skips cleanly. The six tests create and drop their
+own scratch databases and cover: PG→PG end to end (messy text data plus
+native `NUMERIC`/`BOOLEAN`/`DATE`/`TIMESTAMP`/`BYTEA` columns, a composite
+primary key, a mixed-case table name, a reserved-word column), SQLite→PG
+and PG→SQLite with matching checksums, `--dry-run` exit codes on PG,
+`--replace` idempotence, `--replace` atomicity (a CHECK violation mid-run
+leaves the previous target contents intact), schema-file plans creating
+tables (including composite PKs) in an empty PG database, and clean
+one-line errors for conflicts and unreachable servers. Verified locally
+against PostgreSQL 16.15 with both psycopg 3 and the psycopg2 fallback;
+CI runs the same suite against a `postgres:16` service on Python 3.10/3.12.
+
 ## Roadmap
 
-- Harden MySQL/PostgreSQL connectors against real servers; add SQL Server
+- Harden the MySQL connector against a real server (PostgreSQL done — see
+  *Tests*); add SQL Server
 - Grok-generated per-dialect migration scripts (review the SQL before it runs)
 - Incremental sync with `updated_at` watermarks (only move changed rows)
 - Scheduled migrations and schema-drift alerts (re-plan when a schema changes)
@@ -252,15 +277,23 @@ All passing.
   columns/transforms in model output), but it has not yet been run with a
   live key — that first live run, and prompt tuning from it, is the first
   task after this MVP.
-- MySQL/PostgreSQL code paths share the same DB-API layer and catalog
-  queries, but the end-to-end demo is verified on SQLite; treat the other
-  dialects as implemented-but-unproven until the hardening milestone.
+- PostgreSQL is verified against a real server (16.15 locally, `postgres:16`
+  in CI): PG→PG, SQLite→PG and PG→SQLite end to end, `--dry-run` and
+  `--replace` including mid-run-failure atomicity, composite primary keys,
+  mixed-case identifiers, and the psycopg2 fallback driver. MySQL shares
+  the same DB-API layer and catalog queries but has **not** been run
+  against a live server yet — treat it as implemented-but-unproven.
+- PostgreSQL coverage is the default `public` schema (the connection's
+  `current_schema()`), plain (non-SSL) connections, and tables up to the
+  tested scale (thousands of rows, batched at 500). Exotic column types
+  (JSONB, arrays, enums) fall back to text handling and are not covered
+  by tests yet.
 - Re-running a migration into a populated target fails (primary-key
   collision) unless you pass `--replace` (clear-then-copy,
   idempotent). `--replace` clears whole tables;
-  row-level upsert/merge is still on the roadmap, and the clear is
-  verified on SQLite — MySQL/PostgreSQL share the code path but are
-  not yet proven against live servers.
+  row-level upsert/merge is still on the roadmap. The clear-and-copy
+  transaction is verified on SQLite and PostgreSQL; on MySQL it shares
+  the code path but is unproven.
 - Foreign keys, indexes beyond primary keys, and views are not migrated yet.
 
 ## 中文简介
@@ -269,8 +302,11 @@ DataBridge 是一个开源的 AI 辅助**数据库到数据库**迁移工具：�
 目标库，用 Grok 一次性理解两边表结构、生成字段映射（成本几美分），然后
 在本机批量搬数据并做校验和验证。托管 ETL 按行计费、月月收钱；DataBridge
 的 AI 成本只跟表结构大小有关，跟数据量无关，搬运本身免费。当前是早期
-MVP：SQLite 全流程可运行并有测试，MySQL/PostgreSQL 连接器已实现（需装
-驱动），无 API Key 时自动用规则引擎离线完成映射。
+MVP：SQLite 全流程可运行并有测试，PostgreSQL 已在真实 PostgreSQL 16
+服务器上端到端验证（PG→PG、SQLite→PG、PG→SQLite，含 --dry-run 与
+--replace 的事务原子性，CI 里也有真 PG 服务跑集成测试）；MySQL 连接器
+已实现（需装驱动）但尚未用真服务器验证。无 API Key 时自动用规则引擎
+离线完成映射。
 
 ## License
 
