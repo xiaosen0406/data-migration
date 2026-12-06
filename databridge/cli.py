@@ -2,7 +2,7 @@
 
     python -m databridge inspect <connection>
     python -m databridge plan --from <connection> --to <connection|schema.json>
-    python -m databridge migrate --plan plan.json [--dry-run]
+    python -m databridge migrate --plan plan.json [--dry-run] [--replace]
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 
 from .connectors import Database, DriverMissingError, type_family
 from .mapping import build_plan_grok, build_plan_rules, format_cost_lines
-from .migrate import format_report, migrate
+from .migrate import MigrationError, format_report, migrate
 
 
 def _load_target_profile(target: str) -> dict:
@@ -114,7 +114,7 @@ def cmd_migrate(args) -> int:
         print("Plan was built against a schema file; pass --to <target connection>.", file=sys.stderr)
         return 2
     report = migrate(plan, source_conn=args.from_conn, target_conn=args.to_conn,
-                     dry_run=args.dry_run)
+                     dry_run=args.dry_run, replace=args.replace)
     for line in format_report(report):
         print(line)
     if args.report:
@@ -158,12 +158,20 @@ def main(argv=None) -> int:
                    help="convert and validate every row and report what would be "
                         "written, without writing to the target (exit 1 if any "
                         "row would be rejected)")
+    p.add_argument("--replace", action="store_true",
+                   help="clear each target table before copying, so re-running "
+                        "a migration is idempotent instead of appending "
+                        "duplicates (with --dry-run, only reports how many "
+                        "existing rows would be cleared)")
     p.set_defaults(func=cmd_migrate)
 
     args = parser.parse_args(argv)
     try:
         return args.func(args)
     except DriverMissingError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except MigrationError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

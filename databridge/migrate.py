@@ -6,6 +6,9 @@ per-column null counts, and a SHA-256 checksum over canonicalized rows.
 Rows that fail conversion are rejected with a reason instead of aborting
 the whole migration. A dry run (dry_run=True) converts and validates
 every row and reports what would be written, without touching the target.
+With replace=True each target table is cleared before copying, so
+re-running a migration is idempotent instead of appending duplicates;
+a dry run with replace=True only reports how many rows would be cleared.
 """
 
 from __future__ import annotations
@@ -35,6 +38,12 @@ _FALSE_WORDS = {"false", "no", "n", "f", "0"}
 
 class TransformError(ValueError):
     pass
+
+
+class MigrationError(RuntimeError):
+    """A migration that cannot proceed as-is (e.g. re-running into a
+    target that already holds conflicting rows). The message says how
+    to fix it; the target is left unchanged."""
 
 
 def _parse_date(value: str) -> str:
@@ -146,11 +155,17 @@ def checksum_rows(rows: list[tuple], families: list[str]) -> str:
 
 
 def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None = None,
-            batch_size: int = BATCH_SIZE, dry_run: bool = False) -> dict:
+            batch_size: int = BATCH_SIZE, dry_run: bool = False,
+            replace: bool = False) -> dict:
     """Execute a plan. With dry_run=True, convert and validate every row
     and report what would be written, but write nothing to the target;
     a dry run also works with no target connection at all (schema-file
     plans), so a migration can be pre-flighted before the target exists.
+    With replace=True, each target table is cleared (all existing rows
+    deleted) before copying, in the same transaction as the inserts, so
+    re-running a migration yields the same final state instead of
+    appending duplicates. Combined with dry_run=True, replace only
+    reports how many existing rows would be cleared.
     """
     src_str = source_conn or plan["source"]["connection"]
     tgt_str = target_conn or plan["target"].get("connection")
@@ -159,6 +174,7 @@ def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None 
         "target": tgt_str,
         "plan_mode": plan.get("mode"),
         "dry_run": dry_run,
+        "replace": replace,
         "tables": [],
     }
 
@@ -168,12 +184,22 @@ def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None 
         if not (dry_run and not tgt_str):
             tgt = stack.enter_context(Database(tgt_str))
         for table_plan in plan["tables"]:
-            report["tables"].append(_migrate_table(src, tgt, table_plan, batch_size, dry_run))
+            report["tables"].append(
+                _migrate_table(src, tgt, table_plan, batch_size, dry_run, replace))
     return report
 
 
+def _target_row_count(tgt: Database | None, table: str) -> int | None:
+    """Existing row count of a target table, or None when there is no
+    target connection or the table does not exist yet."""
+    if tgt is None or table not in tgt.list_tables():
+        return None
+    return tgt.query(f"SELECT COUNT(*) FROM {tgt.quote(table)}")[0][0]
+
+
 def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
-                   batch_size: int, dry_run: bool = False) -> dict:
+                   batch_size: int, dry_run: bool = False,
+                   replace: bool = False) -> dict:
     src_table = table_plan["source_table"]
     tgt_table = table_plan["target_table"]
     mappings = table_plan["columns"]
@@ -181,8 +207,15 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
     tgt_meta = {c["name"]: c for c in tgt_columns}
     families = [type_family(tgt_meta[m["target"]]["type"]) for m in mappings]
 
+    rows_would_clear = _target_row_count(tgt, tgt_table) if replace else None
+    rows_cleared = 0
     if not dry_run:
         tgt.create_table_if_missing(tgt_table, tgt_columns)
+        if replace:
+            # Clear first, insert after, one commit at the end: a failed
+            # run leaves the previous target contents intact.
+            rows_cleared = _target_row_count(tgt, tgt_table) or 0
+            tgt.execute(f"DELETE FROM {tgt.quote(tgt_table)}")
 
     src_cols = ", ".join(src.quote(m["source"]) for m in mappings)
     insert_sql = None
@@ -220,7 +253,24 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
             accepted_rows.append(converted)
         if out_batch and not dry_run:
             tgt_cursor = tgt._conn.cursor()
-            tgt_cursor.executemany(insert_sql, out_batch)
+            try:
+                tgt_cursor.executemany(insert_sql, out_batch)
+            except Exception as exc:
+                # DB-API drivers name this differently (sqlite3/pymysql
+                # IntegrityError, psycopg UniqueViolation); match by name
+                # so no driver import is needed here.
+                if "Integrity" in type(exc).__name__ or "UniqueViolation" in type(exc).__name__:
+                    try:
+                        tgt._conn.rollback()
+                    except Exception:
+                        pass
+                    raise MigrationError(
+                        f"target table {tgt_table!r} already holds rows that "
+                        f"conflict with this migration ({exc}). Nothing was "
+                        f"committed. Re-run with --replace to clear the "
+                        f"target table first, or empty it yourself."
+                    ) from exc
+                raise
             rows_written += len(out_batch)
 
     expected_checksum = checksum_rows(accepted_rows, families)
@@ -233,6 +283,9 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
             "source_table": src_table,
             "target_table": tgt_table,
             "dry_run": True,
+            "replace": replace,
+            "rows_cleared": 0,
+            "rows_would_clear": rows_would_clear if replace else 0,
             "rows_read": rows_read,
             "rows_written": 0,
             "rows_would_write": len(accepted_rows),
@@ -260,6 +313,9 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
         "source_table": src_table,
         "target_table": tgt_table,
         "dry_run": False,
+        "replace": replace,
+        "rows_cleared": rows_cleared,
+        "rows_would_clear": rows_cleared,
         "rows_read": rows_read,
         "rows_written": rows_written,
         "rows_would_write": rows_written,
@@ -287,6 +343,12 @@ def format_report(report: dict) -> list[str]:
                 f"  rows read {t['rows_read']}, would write {t['rows_would_write']}, "
                 f"rejected {t['rows_rejected']}"
             )
+            if t.get("replace"):
+                would_clear = t.get("rows_would_clear")
+                if would_clear is None:
+                    lines.append("  --replace: target table does not exist yet, nothing to clear")
+                else:
+                    lines.append(f"  --replace: would clear {would_clear} existing target rows")
             for r in t["rejects"]:
                 lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
             nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())
@@ -304,6 +366,8 @@ def format_report(report: dict) -> list[str]:
             f"  rows read {t['rows_read']}, written {t['rows_written']}, "
             f"rejected {t['rows_rejected']}"
         )
+        if t.get("replace"):
+            lines.append(f"  --replace: cleared {t['rows_cleared']} existing target rows first")
         for r in t["rejects"]:
             lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
         nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())
