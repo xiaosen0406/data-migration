@@ -4,12 +4,14 @@ Reads the source with a server-side cursor in batches, applies the plan's
 transforms, writes to the target, and validates the result with row counts,
 per-column null counts, and a SHA-256 checksum over canonicalized rows.
 Rows that fail conversion are rejected with a reason instead of aborting
-the whole migration.
+the whole migration. A dry run (dry_run=True) converts and validates
+every row and reports what would be written, without touching the target.
 """
 
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack
 from datetime import datetime
 
 from .connectors import Database, type_family
@@ -144,23 +146,34 @@ def checksum_rows(rows: list[tuple], families: list[str]) -> str:
 
 
 def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None = None,
-            batch_size: int = BATCH_SIZE) -> dict:
+            batch_size: int = BATCH_SIZE, dry_run: bool = False) -> dict:
+    """Execute a plan. With dry_run=True, convert and validate every row
+    and report what would be written, but write nothing to the target;
+    a dry run also works with no target connection at all (schema-file
+    plans), so a migration can be pre-flighted before the target exists.
+    """
     src_str = source_conn or plan["source"]["connection"]
-    tgt_str = target_conn or plan["target"]["connection"]
+    tgt_str = target_conn or plan["target"].get("connection")
     report = {
         "source": src_str,
         "target": tgt_str,
         "plan_mode": plan.get("mode"),
+        "dry_run": dry_run,
         "tables": [],
     }
 
-    with Database(src_str) as src, Database(tgt_str) as tgt:
+    with ExitStack() as stack:
+        src = stack.enter_context(Database(src_str))
+        tgt = None
+        if not (dry_run and not tgt_str):
+            tgt = stack.enter_context(Database(tgt_str))
         for table_plan in plan["tables"]:
-            report["tables"].append(_migrate_table(src, tgt, table_plan, batch_size))
+            report["tables"].append(_migrate_table(src, tgt, table_plan, batch_size, dry_run))
     return report
 
 
-def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: int) -> dict:
+def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
+                   batch_size: int, dry_run: bool = False) -> dict:
     src_table = table_plan["source_table"]
     tgt_table = table_plan["target_table"]
     mappings = table_plan["columns"]
@@ -168,12 +181,15 @@ def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: i
     tgt_meta = {c["name"]: c for c in tgt_columns}
     families = [type_family(tgt_meta[m["target"]]["type"]) for m in mappings]
 
-    tgt.create_table_if_missing(tgt_table, tgt_columns)
+    if not dry_run:
+        tgt.create_table_if_missing(tgt_table, tgt_columns)
 
     src_cols = ", ".join(src.quote(m["source"]) for m in mappings)
-    tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
-    placeholders = ", ".join([tgt.placeholder] * len(mappings))
-    insert_sql = f"INSERT INTO {tgt.quote(tgt_table)} ({tgt_cols}) VALUES ({placeholders})"
+    insert_sql = None
+    if not dry_run:
+        tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
+        placeholders = ", ".join([tgt.placeholder] * len(mappings))
+        insert_sql = f"INSERT INTO {tgt.quote(tgt_table)} ({tgt_cols}) VALUES ({placeholders})"
 
     rows_read = rows_written = 0
     rejects: list[dict] = []
@@ -202,15 +218,38 @@ def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: i
                 continue
             out_batch.append(converted)
             accepted_rows.append(converted)
-        if out_batch:
+        if out_batch and not dry_run:
             tgt_cursor = tgt._conn.cursor()
             tgt_cursor.executemany(insert_sql, out_batch)
             rows_written += len(out_batch)
+
+    expected_checksum = checksum_rows(accepted_rows, families)
+    if dry_run:
+        # Nothing was written: validate the would-be result only.
+        null_counts = {}
+        for i, m in enumerate(mappings):
+            null_counts[m["target"]] = sum(1 for r in accepted_rows if r[i] is None)
+        return {
+            "source_table": src_table,
+            "target_table": tgt_table,
+            "dry_run": True,
+            "rows_read": rows_read,
+            "rows_written": 0,
+            "rows_would_write": len(accepted_rows),
+            "rows_rejected": rows_read - len(accepted_rows),
+            "rejects": rejects,
+            "target_row_count": None,
+            "target_null_counts": null_counts,
+            "checksum_expected": expected_checksum,
+            "checksum_actual": None,
+            "checksum_match": None,
+        }
+
     tgt.commit()
 
     # Validation: read the target back and compare counts + checksum.
+    tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
     target_rows = tgt.query(f"SELECT {tgt_cols} FROM {tgt.quote(tgt_table)}")
-    expected_checksum = checksum_rows(accepted_rows, families)
     actual_checksum = checksum_rows(target_rows, families)
 
     null_counts = {}
@@ -220,8 +259,10 @@ def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: i
     return {
         "source_table": src_table,
         "target_table": tgt_table,
+        "dry_run": False,
         "rows_read": rows_read,
         "rows_written": rows_written,
+        "rows_would_write": rows_written,
         "rows_rejected": rows_read - rows_written,
         "rejects": rejects,
         "target_row_count": len(target_rows),
@@ -233,6 +274,28 @@ def _migrate_table(src: Database, tgt: Database, table_plan: dict, batch_size: i
 
 
 def format_report(report: dict) -> list[str]:
+    if report.get("dry_run"):
+        target = report["target"] or "(no target connection)"
+        lines = [
+            f"DRY RUN — no data written: {report['source']} -> {target} "
+            f"(plan mode: {report['plan_mode']})"
+        ]
+        for t in report["tables"]:
+            lines.append("")
+            lines.append(f"Table {t['source_table']} -> {t['target_table']}")
+            lines.append(
+                f"  rows read {t['rows_read']}, would write {t['rows_would_write']}, "
+                f"rejected {t['rows_rejected']}"
+            )
+            for r in t["rejects"]:
+                lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
+            nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())
+            lines.append(f"  would-be target null counts: {nulls}")
+            lines.append(f"  checksum expected {t['checksum_expected'][:16]}...")
+            lines.append("  checksum actual   skipped (dry run)")
+            lines.append("  checksum match: SKIPPED (dry run)")
+        return lines
+
     lines = [f"Migration: {report['source']} -> {report['target']} (plan mode: {report['plan_mode']})"]
     for t in report["tables"]:
         lines.append("")

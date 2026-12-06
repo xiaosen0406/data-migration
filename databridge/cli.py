@@ -2,7 +2,7 @@
 
     python -m databridge inspect <connection>
     python -m databridge plan --from <connection> --to <connection|schema.json>
-    python -m databridge migrate --plan plan.json
+    python -m databridge migrate --plan plan.json [--dry-run]
 """
 
 from __future__ import annotations
@@ -110,17 +110,22 @@ def cmd_plan(args) -> int:
 def cmd_migrate(args) -> int:
     with open(args.plan, encoding="utf-8") as fh:
         plan = json.load(fh)
-    if not (args.to_conn or plan["target"].get("connection")):
+    if not args.dry_run and not (args.to_conn or plan["target"].get("connection")):
         print("Plan was built against a schema file; pass --to <target connection>.", file=sys.stderr)
         return 2
-    report = migrate(plan, source_conn=args.from_conn, target_conn=args.to_conn)
+    report = migrate(plan, source_conn=args.from_conn, target_conn=args.to_conn,
+                     dry_run=args.dry_run)
     for line in format_report(report):
         print(line)
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2, default=str)
         print(f"\nReport saved to {args.report}")
-    ok = all(t["checksum_match"] for t in report["tables"])
+    if args.dry_run:
+        # Pre-flight verdict: non-zero when any row would be rejected.
+        ok = all(t["rows_rejected"] == 0 for t in report["tables"])
+    else:
+        ok = all(t["checksum_match"] for t in report["tables"])
     return 0 if ok else 1
 
 
@@ -149,6 +154,10 @@ def main(argv=None) -> int:
     p.add_argument("--from", dest="from_conn", help="override source connection")
     p.add_argument("--to", dest="to_conn", help="override target connection")
     p.add_argument("--report", help="save the validation report as JSON")
+    p.add_argument("--dry-run", action="store_true",
+                   help="convert and validate every row and report what would be "
+                        "written, without writing to the target (exit 1 if any "
+                        "row would be rejected)")
     p.set_defaults(func=cmd_migrate)
 
     args = parser.parse_args(argv)
