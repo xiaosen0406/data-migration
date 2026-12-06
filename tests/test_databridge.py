@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from databridge.connectors import Database  # noqa: E402
 from databridge.mapping import build_plan_grok, build_plan_rules  # noqa: E402
-from databridge.migrate import migrate  # noqa: E402
+from databridge.migrate import MigrationError, migrate  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "demo"))
 import make_demo_db  # noqa: E402
@@ -276,6 +276,87 @@ def test_cli_dry_run_exit_codes():
         assert cli_main(["migrate", "--plan", plan_path]) == 2
 
 
+def test_replace_rerun_is_idempotent():
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, _, tgt = _build_demo_plan(tmp)
+        first = migrate(plan)
+        first_by_table = {t["target_table"]: t for t in first["tables"]}
+        assert first_by_table["users"]["checksum_match"] is True
+
+        # A plain re-run collides with the rows already there (users.id
+        # is a primary key): it must fail with a clear MigrationError,
+        # not a driver traceback, and leave the target unchanged.
+        try:
+            migrate(plan)
+            raise AssertionError("plain re-run should have raised MigrationError")
+        except MigrationError as exc:
+            assert "--replace" in str(exc)
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 11
+        conn.close()
+
+        # --replace clears first, so the re-run lands on the same state
+        # as the first run, checksum included.
+        third = migrate(plan, replace=True)
+        third_by_table = {t["target_table"]: t for t in third["tables"]}
+        assert third["replace"] is True
+        assert third_by_table["users"]["rows_cleared"] == 11
+        assert third_by_table["orders"]["rows_cleared"] == 15
+        assert third_by_table["users"]["target_row_count"] == 11
+        assert third_by_table["orders"]["target_row_count"] == 15
+        assert third_by_table["users"]["checksum_match"] is True
+        assert third_by_table["orders"]["checksum_match"] is True
+        assert (third_by_table["users"]["checksum_actual"]
+                == first_by_table["users"]["checksum_actual"])
+
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 11
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 15
+        conn.close()
+
+
+def test_dry_run_replace_reports_would_clear_without_deleting():
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, _, tgt = _build_demo_plan(tmp)
+        migrate(plan)
+
+        dry = migrate(plan, dry_run=True, replace=True)
+        by_table = {t["target_table"]: t for t in dry["tables"]}
+        assert by_table["users"]["rows_would_clear"] == 11
+        assert by_table["orders"]["rows_would_clear"] == 15
+        assert by_table["users"]["rows_cleared"] == 0
+        assert by_table["users"]["rows_would_write"] == 11
+
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 11
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 15
+        conn.close()
+
+        # No target connection: would-clear is unknown (None), not a crash.
+        plan["target"]["connection"] = None
+        dry_no_target = migrate(plan, dry_run=True, replace=True)
+        by_table = {t["target_table"]: t for t in dry_no_target["tables"]}
+        assert by_table["users"]["rows_would_clear"] is None
+
+
+def test_cli_replace_exit_code():
+    from databridge.cli import main as cli_main
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plan, _, tgt = _build_demo_plan(tmp)
+        plan_path = os.path.join(tmp, "plan.json")
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+
+        migrate(plan)
+        # Plain re-run: clear error, exit 2, target untouched.
+        assert cli_main(["migrate", "--plan", plan_path]) == 2
+        assert cli_main(["migrate", "--plan", plan_path, "--replace"]) == 0
+        conn = sqlite3.connect(tgt)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 11
+        conn.close()
+
+
 if __name__ == "__main__":
     test_inspect_profiles_live_database()
     print("PASS test_inspect_profiles_live_database")
@@ -291,4 +372,10 @@ if __name__ == "__main__":
     print("PASS test_dry_run_without_target_connection")
     test_cli_dry_run_exit_codes()
     print("PASS test_cli_dry_run_exit_codes")
+    test_replace_rerun_is_idempotent()
+    print("PASS test_replace_rerun_is_idempotent")
+    test_dry_run_replace_reports_would_clear_without_deleting()
+    print("PASS test_dry_run_replace_reports_would_clear_without_deleting")
+    test_cli_replace_exit_code()
+    print("PASS test_cli_replace_exit_code")
     print("\nAll DataBridge tests passed.")
