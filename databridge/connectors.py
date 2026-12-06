@@ -6,7 +6,7 @@ adding one small dialect branch here, not a new code path elsewhere.
 Connection strings:
     sqlite:///path/to/file.db        (stdlib sqlite3, works out of the box)
     mysql://user:pass@host:3306/db  (requires: pip install pymysql)
-    postgresql://user:pass@host/db  (requires: pip install psycopg)
+    postgresql://user:pass@host/db  (requires: pip install psycopg; psycopg2 also works)
 """
 
 from __future__ import annotations
@@ -17,6 +17,12 @@ from urllib.parse import unquote, urlparse
 
 class DriverMissingError(RuntimeError):
     pass
+
+
+class DatabaseConnectionError(RuntimeError):
+    """The database could not be reached or opened. The message names
+    the target (never the password) so the CLI can report it cleanly
+    instead of dumping a driver traceback."""
 
 
 class Database:
@@ -43,7 +49,12 @@ class Database:
                 path = path[1:]
             if not path:
                 raise ValueError(f"Invalid SQLite connection string: {conn_str!r}")
-            return "sqlite", sqlite3.connect(path)
+            try:
+                return "sqlite", sqlite3.connect(path)
+            except sqlite3.Error as exc:
+                raise DatabaseConnectionError(
+                    f"could not open SQLite database {path!r}: {exc}"
+                ) from exc
 
         if scheme == "mysql":
             try:
@@ -53,14 +64,25 @@ class Database:
                     "MySQL support requires the pymysql driver. "
                     "Install it with: pip install pymysql"
                 ) from exc
-            return "mysql", pymysql.connect(
-                host=parsed.hostname or "localhost",
-                port=parsed.port or 3306,
-                user=unquote(parsed.username or ""),
-                password=unquote(parsed.password or ""),
-                database=parsed.path.lstrip("/"),
-                autocommit=True,
-            )
+            # No autocommit: --replace relies on DELETE + inserts sharing
+            # one transaction (committed explicitly by the caller), so a
+            # failed run leaves the previous target contents intact.
+            try:
+                conn = pymysql.connect(
+                    host=parsed.hostname or "localhost",
+                    port=parsed.port or 3306,
+                    user=unquote(parsed.username or ""),
+                    password=unquote(parsed.password or ""),
+                    database=parsed.path.lstrip("/"),
+                    autocommit=False,
+                )
+            except Exception as exc:
+                raise DatabaseConnectionError(
+                    f"could not connect to MySQL database "
+                    f"{parsed.path.lstrip('/')!r} at "
+                    f"{parsed.hostname or 'localhost'}:{parsed.port or 3306}: {exc}"
+                ) from exc
+            return "mysql", conn
 
         if scheme in ("postgresql", "postgres"):
             try:
@@ -73,14 +95,27 @@ class Database:
                         "PostgreSQL support requires the psycopg driver. "
                         "Install it with: pip install psycopg"
                     ) from exc
-            conn = psycopg.connect(
-                host=parsed.hostname or "localhost",
-                port=parsed.port or 5432,
-                user=unquote(parsed.username or ""),
-                password=unquote(parsed.password or ""),
-                dbname=parsed.path.lstrip("/"),
-            )
-            conn.autocommit = True
+            # No autocommit: --replace relies on DELETE + inserts sharing
+            # one transaction (committed explicitly by the caller), so a
+            # failed run leaves the previous target contents intact.
+            # (This connector previously set autocommit=True, which would
+            # have committed the DELETE before the inserts ran; the
+            # atomic behavior is covered by
+            # test_pg_replace_is_atomic_on_failure.)
+            try:
+                conn = psycopg.connect(
+                    host=parsed.hostname or "localhost",
+                    port=parsed.port or 5432,
+                    user=unquote(parsed.username or ""),
+                    password=unquote(parsed.password or ""),
+                    dbname=parsed.path.lstrip("/"),
+                )
+            except Exception as exc:
+                raise DatabaseConnectionError(
+                    f"could not connect to PostgreSQL database "
+                    f"{parsed.path.lstrip('/')!r} at "
+                    f"{parsed.hostname or 'localhost'}:{parsed.port or 5432}: {exc}"
+                ) from exc
             return "postgresql", conn
 
         raise ValueError(
@@ -165,9 +200,15 @@ class Database:
             "SELECT column_name FROM information_schema.key_column_usage "
             f"WHERE table_name = {self.placeholder} AND constraint_name = 'PRIMARY'"
             if self.dialect == "mysql"
+            # Match on pg_class.relname, not %s::regclass: a regclass cast
+            # folds unquoted names to lowercase, so a mixed-case table
+            # ("UserNotes") would raise "relation does not exist".
             else "SELECT a.attname FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
-            f"WHERE i.indrelid = {self.placeholder}::regclass AND i.indisprimary",
+            f"WHERE c.relname = {self.placeholder} "
+            "AND n.nspname = current_schema() AND i.indisprimary",
             (table,),
         )
         pks = {r[0] for r in pk_rows}
@@ -226,14 +267,19 @@ class Database:
     def create_table_if_missing(self, table: str, columns: list[dict]) -> None:
         q = self.quote
         defs = []
+        pk_cols = []
         for col in columns:
             sql_type = sql_type_for(self.dialect, col.get("type") or col.get("declared_type", "TEXT"))
             piece = f"{q(col['name'])} {sql_type}"
             if col.get("pk"):
-                piece += " PRIMARY KEY"
+                pk_cols.append(col["name"])
             elif col.get("nullable") is False:
                 piece += " NOT NULL"
             defs.append(piece)
+        if pk_cols:
+            # Table-level constraint: inline "PRIMARY KEY" per column is a
+            # syntax error for composite keys on every dialect.
+            defs.append(f"PRIMARY KEY ({', '.join(q(c) for c in pk_cols)})")
         self.execute(f"CREATE TABLE IF NOT EXISTS {q(table)} ({', '.join(defs)})")
         self.commit()
 

@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from .connectors import Database, DriverMissingError, type_family
+from .connectors import Database, DatabaseConnectionError, DriverMissingError, type_family
 from .mapping import build_plan_grok, build_plan_rules, format_cost_lines
 from .migrate import MigrationError, format_report, migrate
 
@@ -168,10 +168,12 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except DriverMissingError as exc:
+    except (DriverMissingError, DatabaseConnectionError, MigrationError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except MigrationError as exc:
+    except (ValueError, OSError) as exc:
+        # Bad connection string, unreadable/invalid plan or schema file:
+        # a usage error with a readable message, not a traceback.
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

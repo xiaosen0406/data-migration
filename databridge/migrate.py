@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 
 from .connectors import Database, type_family
 
@@ -140,8 +141,15 @@ def _canonical(value, family: str) -> str:
         return "<NULL>"
     if family == "bool":
         return "1" if value in (True, 1, "1", "true", "True") else "0"
+    if isinstance(value, Decimal):
+        # PostgreSQL NUMERIC reads back as Decimal('2.50') while the same
+        # value in a REAL/DOUBLE column is float 2.5; normalize both to
+        # the same spelling or cross-dialect checksums never match.
+        return format(value.normalize(), "f")
     if isinstance(value, float):
         return f"{value:.6f}".rstrip("0").rstrip(".")
+    if isinstance(value, (bytes, memoryview)):
+        return bytes(value).hex()
     if hasattr(value, "strftime"):
         return value.strftime("%Y-%m-%d %H:%M:%S") if family == "datetime" else value.strftime("%Y-%m-%d")
     return str(value)
@@ -152,6 +160,51 @@ def checksum_rows(rows: list[tuple], families: list[str]) -> str:
         "|".join(_canonical(v, families[i]) for i, v in enumerate(row)) for row in rows
     )
     return hashlib.sha256("\n".join(canonical).encode()).hexdigest()
+
+
+def _coerce_for_target(value, family: str, dialect: str | None):
+    """Normalize a converted value into what the target driver binds
+    natively. PostgreSQL/MySQL drivers accept date/datetime/Decimal/
+    bytes objects as-is; sqlite3 does not (its date/datetime adapters
+    are deprecated), so for a SQLite target dates become ISO strings
+    and Decimals become floats. memoryview (psycopg2's bytea type)
+    becomes bytes everywhere."""
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if dialect != "sqlite" or value is None:
+        return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    return value
+
+
+def _db_error_kind(exc: Exception) -> str | None:
+    """Classify a driver error without importing the driver: SQLSTATE
+    class 23 = integrity constraint violation, 22 = data exception
+    (value does not fit the column), 08 = connection failure. Falls
+    back to DB-API class names for drivers without SQLSTATEs."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate:
+        prefix = str(sqlstate)[:2]
+        if prefix == "23":
+            return "integrity"
+        if prefix == "22":
+            return "data"
+        if prefix == "08":
+            return "connection"
+        return None
+    name = type(exc).__name__
+    if "Integrity" in name or name.endswith("Violation"):
+        return "integrity"
+    if name == "DataError":
+        return "data"
+    if name == "OperationalError":
+        return "connection"
+    return None
 
 
 def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None = None,
@@ -210,12 +263,24 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
     rows_would_clear = _target_row_count(tgt, tgt_table) if replace else None
     rows_cleared = 0
     if not dry_run:
-        tgt.create_table_if_missing(tgt_table, tgt_columns)
-        if replace:
-            # Clear first, insert after, one commit at the end: a failed
-            # run leaves the previous target contents intact.
-            rows_cleared = _target_row_count(tgt, tgt_table) or 0
-            tgt.execute(f"DELETE FROM {tgt.quote(tgt_table)}")
+        try:
+            tgt.create_table_if_missing(tgt_table, tgt_columns)
+            if replace:
+                # Clear first, insert after, one commit at the end: a failed
+                # run leaves the previous target contents intact.
+                rows_cleared = _target_row_count(tgt, tgt_table) or 0
+                tgt.execute(f"DELETE FROM {tgt.quote(tgt_table)}")
+        except Exception as exc:
+            if _db_error_kind(exc) is None:
+                raise
+            try:
+                tgt._conn.rollback()
+            except Exception:
+                pass
+            raise MigrationError(
+                f"could not prepare target table {tgt_table!r}: {exc}. "
+                f"Nothing was committed for this table."
+            ) from exc
 
     src_cols = ", ".join(src.quote(m["source"]) for m in mappings)
     insert_sql = None
@@ -228,7 +293,15 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
     rejects: list[dict] = []
     accepted_rows: list[tuple] = []
 
-    cursor = src.execute(f"SELECT {src_cols} FROM {src.quote(src_table)}")
+    try:
+        cursor = src.execute(f"SELECT {src_cols} FROM {src.quote(src_table)}")
+    except Exception as exc:
+        if _db_error_kind(exc) is None and type(exc).__name__ != "ProgrammingError":
+            raise
+        raise MigrationError(
+            f"could not read source table {src_table!r}: {exc}. "
+            f"Check the plan against the source database (inspect it again)."
+        ) from exc
     while True:
         batch = cursor.fetchmany(batch_size)
         if not batch:
@@ -238,7 +311,11 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
             rows_read += 1
             try:
                 converted = tuple(
-                    apply_transforms(raw[i], m.get("transforms", []))
+                    _coerce_for_target(
+                        apply_transforms(raw[i], m.get("transforms", [])),
+                        families[i],
+                        tgt.dialect if tgt is not None else None,
+                    )
                     for i, m in enumerate(mappings)
                 )
                 for i, m in enumerate(mappings):
@@ -256,21 +333,38 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
             try:
                 tgt_cursor.executemany(insert_sql, out_batch)
             except Exception as exc:
-                # DB-API drivers name this differently (sqlite3/pymysql
-                # IntegrityError, psycopg UniqueViolation); match by name
-                # so no driver import is needed here.
-                if "Integrity" in type(exc).__name__ or "UniqueViolation" in type(exc).__name__:
-                    try:
-                        tgt._conn.rollback()
-                    except Exception:
-                        pass
+                # Drivers name these differently (sqlite3/pymysql
+                # IntegrityError, psycopg UniqueViolation/NotNullViolation/
+                # CheckViolation, data errors like value-too-long); classify
+                # by SQLSTATE/class name so no driver import is needed here.
+                kind = _db_error_kind(exc)
+                if kind is None:
+                    raise
+                try:
+                    tgt._conn.rollback()
+                except Exception:
+                    pass
+                if kind == "integrity":
                     raise MigrationError(
-                        f"target table {tgt_table!r} already holds rows that "
-                        f"conflict with this migration ({exc}). Nothing was "
-                        f"committed. Re-run with --replace to clear the "
-                        f"target table first, or empty it yourself."
+                        f"target table {tgt_table!r} rejected the data "
+                        f"({exc}). Nothing was committed for this table. "
+                        f"If rows already there conflict with this migration, "
+                        f"re-run with --replace to clear the target table "
+                        f"first; otherwise check the target constraints "
+                        f"against the plan."
                     ) from exc
-                raise
+                if kind == "data":
+                    raise MigrationError(
+                        f"a value does not fit target table {tgt_table!r} "
+                        f"({exc}). Nothing was committed for this table. "
+                        f"Check the plan's transforms and target types, or "
+                        f"fix the offending source data."
+                    ) from exc
+                raise MigrationError(
+                    f"lost the connection to the target while writing "
+                    f"{tgt_table!r} ({exc}). Nothing was committed for "
+                    f"this table."
+                ) from exc
             rows_written += len(out_batch)
 
     expected_checksum = checksum_rows(accepted_rows, families)
