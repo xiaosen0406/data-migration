@@ -47,6 +47,10 @@ python -m databridge migrate --plan demo/plan.json
 # Optional pre-flight: convert and validate everything, write nothing.
 # Exits 1 because the demo data has two unconvertible rows — that's the point.
 python -m databridge migrate --plan demo/plan.json --dry-run
+
+# Safe re-run: clear each target table first, so running migrate twice
+# lands on the same state instead of appending duplicates.
+python -m databridge migrate --plan demo/plan.json --replace
 ```
 
 Real output (rule-based mode; set `XAI_API_KEY` for Grok mode — same plan
@@ -176,6 +180,14 @@ inspect  ->  plan  ->  migrate
   expected checksum, but nothing is written to the target — it works
   even before the target exists (schema-file plans). Dry-run exit code
   is 1 if any row would be rejected, 0 if the data is clean.
+  `--replace` makes re-runs idempotent: each target table is cleared
+  before copying (same transaction as the inserts, so a failed run
+  leaves the previous contents intact) and the report shows how many
+  existing rows were cleared. Combined `--dry-run --replace` only
+  reports how many rows would be cleared. Without `--replace`, a
+  re-run into a target that already holds the migrated rows fails
+  cleanly (exit 2, target unchanged) with a message pointing at
+  `--replace` — no driver traceback, no half-written target.
 
 Everything runs on Python's DB-API 2.0, so each database is one small
 dialect branch (`databridge/connectors.py`), not a new code path.
@@ -212,7 +224,12 @@ in the model reply are all cleaned up before migrating — so the Grok code
 path is covered without needing a live key in CI. Three more tests cover
 `--dry-run`: it writes nothing, reports the same rejects and expected
 checksums as a real run, works with no target connection, and its CLI
-exit codes (1 with rejects, 0 when clean). GitHub Actions runs the
+exit codes (1 with rejects, 0 when clean). Three more cover
+`--replace`: a plain re-run fails cleanly on the primary-key
+collision and leaves the target untouched, `--replace` restores the
+first run's exact state (checksum included), and
+`--dry-run --replace` reports would-clear counts without deleting.
+GitHub Actions runs the
 suite plus the full demo on Python 3.10 and 3.12 (`.github/workflows/test.yml`).
 All passing.
 
@@ -223,7 +240,7 @@ All passing.
 - Incremental sync with `updated_at` watermarks (only move changed rows)
 - Scheduled migrations and schema-drift alerts (re-plan when a schema changes)
 - Web UI for reviewing and editing mapping plans
-- Upsert mode and idempotent re-runs
+- Upsert mode (merge by primary key instead of full-table replace)
 
 ## Limitations (honest list)
 
@@ -238,8 +255,12 @@ All passing.
 - MySQL/PostgreSQL code paths share the same DB-API layer and catalog
   queries, but the end-to-end demo is verified on SQLite; treat the other
   dialects as implemented-but-unproven until the hardening milestone.
-- Re-running a migration appends rows; truncate the target first (upsert
-  mode is on the roadmap).
+- Re-running a migration into a populated target fails (primary-key
+  collision) unless you pass `--replace` (clear-then-copy,
+  idempotent). `--replace` clears whole tables;
+  row-level upsert/merge is still on the roadmap, and the clear is
+  verified on SQLite — MySQL/PostgreSQL share the code path but are
+  not yet proven against live servers.
 - Foreign keys, indexes beyond primary keys, and views are not migrated yet.
 
 ## 中文简介
