@@ -29,6 +29,7 @@ _DATE_FORMATS = [
     "%d/%m/%Y", "%m/%d/%Y",
 ]
 _DATETIME_FORMATS = [
+    "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M",
     "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M",
     "%b %d %Y %H:%M", "%B %d, %Y %H:%M", "%d %b %Y %H:%M",
@@ -63,11 +64,19 @@ def _parse_date(value: str) -> str:
     raise TransformError(f"unrecognized date format: {value!r}")
 
 
+def _fmt_dt(value) -> str:
+    """ISO-ish datetime spelling that keeps microseconds when present
+    (DATETIME(6)/TIMESTAMP(6) values must not silently lose them)."""
+    base = value.strftime("%Y-%m-%d %H:%M:%S")
+    micros = getattr(value, "microsecond", 0)
+    return f"{base}.{micros:06d}" if micros else base
+
+
 def _parse_datetime(value: str) -> str:
     text = value.strip()
     for fmt in _DATETIME_FORMATS:
         try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
+            return _fmt_dt(datetime.strptime(text, fmt))
         except ValueError:
             continue
     for fmt in _DATE_FORMATS:
@@ -93,17 +102,23 @@ def apply_transforms(value, transforms: list[str]):
             if isinstance(value, str) and value.strip() == "":
                 return None
         elif name == "to_int":
-            text = str(value).replace(",", "").strip()
-            try:
-                value = int(text)
-            except ValueError:
+            if isinstance(value, bool):
+                value = int(value)
+            elif isinstance(value, (bytes, memoryview)):
+                # MySQL BIT columns read back as bytes (b"\x01").
+                value = int.from_bytes(bytes(value), "big") if value else 0
+            else:
+                text = str(value).replace(",", "").strip()
                 try:
-                    as_float = float(text)
+                    value = int(text)
                 except ValueError:
-                    raise TransformError(f"cannot convert {value!r} to integer")
-                if as_float != int(as_float):
-                    raise TransformError(f"cannot convert {value!r} to integer")
-                value = int(as_float)
+                    try:
+                        as_float = float(text)
+                    except ValueError:
+                        raise TransformError(f"cannot convert {value!r} to integer")
+                    if as_float != int(as_float):
+                        raise TransformError(f"cannot convert {value!r} to integer")
+                    value = int(as_float)
         elif name == "to_float":
             text = str(value).replace(",", "").replace("$", "").strip()
             try:
@@ -113,6 +128,8 @@ def apply_transforms(value, transforms: list[str]):
         elif name == "to_bool":
             if isinstance(value, bool):
                 pass
+            elif isinstance(value, (bytes, memoryview)):
+                value = bool(int.from_bytes(bytes(value), "big")) if value else False
             elif isinstance(value, (int, float)):
                 value = bool(value)
             else:
@@ -130,7 +147,7 @@ def apply_transforms(value, transforms: list[str]):
         elif name == "parse_datetime":
             value = value if not isinstance(value, str) else _parse_datetime(value)
             if hasattr(value, "strftime"):
-                value = value.strftime("%Y-%m-%d %H:%M:%S")
+                value = _fmt_dt(value)
         else:
             raise TransformError(f"unknown transform: {name}")
     return value
@@ -140,7 +157,13 @@ def _canonical(value, family: str) -> str:
     if value is None:
         return "<NULL>"
     if family == "bool":
+        if isinstance(value, (bytes, memoryview)):
+            return "1" if value and int.from_bytes(bytes(value), "big") else "0"
         return "1" if value in (True, 1, "1", "true", "True") else "0"
+    if family == "int" and isinstance(value, (bytes, memoryview)):
+        # MySQL BIT reads back as bytes; the same value bound as an int
+        # elsewhere must canonicalize identically.
+        return str(int.from_bytes(bytes(value), "big")) if value else "0"
     if isinstance(value, Decimal):
         # PostgreSQL NUMERIC reads back as Decimal('2.50') while the same
         # value in a REAL/DOUBLE column is float 2.5; normalize both to
@@ -151,7 +174,7 @@ def _canonical(value, family: str) -> str:
     if isinstance(value, (bytes, memoryview)):
         return bytes(value).hex()
     if hasattr(value, "strftime"):
-        return value.strftime("%Y-%m-%d %H:%M:%S") if family == "datetime" else value.strftime("%Y-%m-%d")
+        return _fmt_dt(value) if family == "datetime" else value.strftime("%Y-%m-%d")
     return str(value)
 
 
@@ -171,12 +194,18 @@ def _coerce_for_target(value, family: str, dialect: str | None):
     becomes bytes everywhere."""
     if isinstance(value, memoryview):
         value = value.tobytes()
+    if family in ("int", "bool") and isinstance(value, bytes):
+        # A MySQL BIT value headed for a numeric/boolean column: bind
+        # the integer, not the raw bytes (SQLite would store a blob).
+        value = int.from_bytes(value, "big") if value else 0
+        if family == "bool":
+            value = bool(value)
     if dialect != "sqlite" or value is None:
         return value
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M:%S")
+        return _fmt_dt(value)
     if isinstance(value, date):
         return value.strftime("%Y-%m-%d")
     return value
@@ -185,8 +214,10 @@ def _coerce_for_target(value, family: str, dialect: str | None):
 def _db_error_kind(exc: Exception) -> str | None:
     """Classify a driver error without importing the driver: SQLSTATE
     class 23 = integrity constraint violation, 22 = data exception
-    (value does not fit the column), 08 = connection failure. Falls
-    back to DB-API class names for drivers without SQLSTATEs."""
+    (value does not fit the column), 42 = syntax/access rule violation
+    (the plan's table/column definitions do not match the database),
+    08 = connection failure. Falls back to DB-API class names for
+    drivers without SQLSTATEs."""
     sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
     if sqlstate:
         prefix = str(sqlstate)[:2]
@@ -194,14 +225,26 @@ def _db_error_kind(exc: Exception) -> str | None:
             return "integrity"
         if prefix == "22":
             return "data"
+        if prefix == "42":
+            return "schema"
         if prefix == "08":
             return "connection"
+        # MySQL 8 reports CHECK constraint violations with the generic
+        # SQLSTATE HY000 (MariaDB uses 23000, PostgreSQL 23514), so fall
+        # back to the vendor errno: 3819 (MySQL) / 4025 (MariaDB).
+        errno = getattr(exc, "errno", None)
+        if errno is None and exc.args and isinstance(exc.args[0], int):
+            errno = exc.args[0]
+        if errno in (3819, 4025):
+            return "integrity"
         return None
     name = type(exc).__name__
     if "Integrity" in name or name.endswith("Violation"):
         return "integrity"
     if name == "DataError":
         return "data"
+    if name == "ProgrammingError":
+        return "schema"
     if name == "OperationalError":
         return "connection"
     return None
@@ -359,6 +402,12 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
                         f"({exc}). Nothing was committed for this table. "
                         f"Check the plan's transforms and target types, or "
                         f"fix the offending source data."
+                    ) from exc
+                if kind == "schema":
+                    raise MigrationError(
+                        f"target table {tgt_table!r} does not match the plan "
+                        f"({exc}). Nothing was committed for this table. "
+                        f"Inspect the target again and rebuild the plan."
                     ) from exc
                 raise MigrationError(
                     f"lost the connection to the target while writing "

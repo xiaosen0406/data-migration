@@ -62,7 +62,9 @@ class Database:
             except ImportError as exc:
                 raise DriverMissingError(
                     "MySQL support requires the pymysql driver. "
-                    "Install it with: pip install pymysql"
+                    "Install it with: pip install \"pymysql[rsa]\" "
+                    "(the rsa extra is required for MySQL 8 "
+                    "caching_sha2_password authentication)"
                 ) from exc
             # No autocommit: --replace relies on DELETE + inserts sharing
             # one transaction (committed explicitly by the caller), so a
@@ -159,9 +161,13 @@ class Database:
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
         elif self.dialect == "mysql":
+            # BASE TABLE only: information_schema.tables also lists views,
+            # and a view is not a migratable table (inspecting one is fine,
+            # but planning inserts into it is not).
             rows = self.query(
                 "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = DATABASE() ORDER BY table_name"
+                "WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' "
+                "ORDER BY table_name"
             )
         else:  # postgresql
             rows = self.query(
@@ -185,8 +191,9 @@ class Database:
             ]
         rows = self.query(
             "SELECT column_name, data_type, is_nullable, "
-            "COALESCE(character_maximum_length, 0) "
-            "FROM information_schema.columns "
+            "COALESCE(character_maximum_length, 0), "
+            + ("column_type " if self.dialect == "mysql" else "'' ")
+            + "FROM information_schema.columns "
             f"WHERE table_name = {self.placeholder} "
             + (
                 "AND table_schema = DATABASE() "
@@ -212,10 +219,21 @@ class Database:
             (table,),
         )
         pks = {r[0] for r in pk_rows}
+
+        def declared(row) -> str:
+            # MySQL BOOLEAN is an alias for TINYINT(1): data_type alone
+            # says "tinyint", which would classify the column as int and
+            # make the planner convert 'yes'/'no' text with to_int
+            # (rejecting every row). column_type keeps the (1) width
+            # MySQL reserves for boolean semantics, so use it.
+            if self.dialect == "mysql" and (row[4] or "").lower() == "tinyint(1)":
+                return "BOOLEAN"
+            return (row[1] or "text").upper()
+
         return [
             {
                 "name": r[0],
-                "declared_type": (r[1] or "text").upper(),
+                "declared_type": declared(r),
                 "nullable": r[2] == "YES",
                 "pk": r[0] in pks,
             }
@@ -270,6 +288,15 @@ class Database:
         pk_cols = []
         for col in columns:
             sql_type = sql_type_for(self.dialect, col.get("type") or col.get("declared_type", "TEXT"))
+            if self.dialect == "mysql" and col.get("pk"):
+                # MySQL cannot index TEXT/BLOB without a key length
+                # (error 1170); a text/blob primary key must be spelled
+                # as a bounded VARCHAR/VARBINARY instead.
+                family = type_family(col.get("type") or col.get("declared_type", "TEXT"))
+                if family == "text":
+                    sql_type = "VARCHAR(255)"
+                elif family == "blob":
+                    sql_type = "VARBINARY(255)"
             piece = f"{q(col['name'])} {sql_type}"
             if col.get("pk"):
                 pk_cols.append(col["name"])
@@ -297,7 +324,10 @@ def type_family(declared_type: str) -> str:
     """Map a declared SQL type to a coarse family: int/float/bool/date/datetime/text/blob."""
     t = (declared_type or "TEXT").upper().strip()
     base = t.split("(")[0].strip()
-    if base in _INT_TYPES or base.endswith("INT"):
+    if base in _INT_TYPES or base.endswith("INT") or base == "BIT":
+        # BIT is a bitfield integer (MySQL BIT(1) is the boolean-ish
+        # special case); drivers hand it back as bytes, which the
+        # int transforms/canonicalization in migrate.py understand.
         return "int"
     if base in _FLOAT_TYPES:
         return "float"
