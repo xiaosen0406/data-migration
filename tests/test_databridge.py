@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from databridge.connectors import Database  # noqa: E402
 from databridge.mapping import build_plan_grok, build_plan_rules  # noqa: E402
-from databridge.migrate import MigrationError, migrate  # noqa: E402
+from databridge.migrate import MigrationError, _db_error_kind, migrate  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "demo"))
 import make_demo_db  # noqa: E402
@@ -357,7 +357,28 @@ def test_cli_replace_exit_code():
         conn.close()
 
 
+def test_db_error_kind_classification():
+    """Driver errors classify by SQLSTATE, with a vendor-errno fallback:
+    MySQL 8 reports CHECK violations as HY000/3819 (MariaDB: 23000/4025),
+    which must still read as an integrity error, not leak as a traceback."""
+
+    class FakeDriverError(Exception):
+        def __init__(self, sqlstate, errno=None):
+            super().__init__(errno, "fake driver error")
+            self.sqlstate = sqlstate
+
+    assert _db_error_kind(FakeDriverError("23000", 1062)) == "integrity"
+    assert _db_error_kind(FakeDriverError("23514")) == "integrity"
+    assert _db_error_kind(FakeDriverError("HY000", 3819)) == "integrity"
+    assert _db_error_kind(FakeDriverError("HY000", 4025)) == "integrity"
+    assert _db_error_kind(FakeDriverError("22001", 1406)) == "data"
+    assert _db_error_kind(FakeDriverError("42S02", 1146)) == "schema"
+    assert _db_error_kind(FakeDriverError("HY000", 9999)) is None
+
+
 if __name__ == "__main__":
+    test_db_error_kind_classification()
+    print("PASS test_db_error_kind_classification")
     test_inspect_profiles_live_database()
     print("PASS test_inspect_profiles_live_database")
     test_plan_maps_and_prices()
