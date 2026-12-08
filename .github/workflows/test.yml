@@ -22,8 +22,20 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h localhost -uroot -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       DATABRIDGE_TEST_PG_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+      DATABRIDGE_TEST_MYSQL_DSN: mysql://root:root@127.0.0.1:3306/mysql
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,10 +43,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install the PostgreSQL driver
         run: pip install "psycopg[binary]"
+      - name: Install the MySQL driver
+        # [rsa] extra pulls in cryptography, which PyMySQL needs for
+        # MySQL 8's default caching_sha2_password full authentication.
+        run: pip install "pymysql[rsa]"
       - name: Run test suite (SQLite pipeline + Grok mode against a mock API)
         run: python tests/test_databridge.py
       - name: Run PostgreSQL integration tests (real server)
         run: python tests/test_postgres.py
+      - name: Run MySQL integration tests (real server)
+        run: python tests/test_mysql.py
       - name: Run the 60-second demo end to end
         run: |
           python demo/make_demo_db.py
