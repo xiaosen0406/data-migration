@@ -9,6 +9,10 @@ every row and reports what would be written, without touching the target.
 With replace=True each target table is cleared before copying, so
 re-running a migration is idempotent instead of appending duplicates;
 a dry run with replace=True only reports how many rows would be cleared.
+With upsert=True rows are inserted or, when their primary key already
+exists in the target, updated in place -- target rows whose keys are
+not in the source are left untouched, so a migration can be re-run
+against a living target instead of a cleared one.
 """
 
 from __future__ import annotations
@@ -250,9 +254,36 @@ def _db_error_kind(exc: Exception) -> str | None:
     return None
 
 
+def _upsert_sql(tgt: Database, table: str, mappings: list[dict],
+                pk_targets: list[str]) -> str:
+    """INSERT that updates on primary-key conflict, spelled per dialect.
+
+    SQLite and PostgreSQL share ON CONFLICT ... DO UPDATE with EXCLUDED;
+    MySQL/MariaDB use ON DUPLICATE KEY UPDATE with VALUES(). When every
+    mapped column is part of the key there is nothing to update, so the
+    conflict clause degrades to DO NOTHING / a no-op self-assignment.
+    """
+    q = tgt.quote
+    cols = ", ".join(q(m["target"]) for m in mappings)
+    placeholders = ", ".join([tgt.placeholder] * len(mappings))
+    base = f"INSERT INTO {q(table)} ({cols}) VALUES ({placeholders})"
+    update_cols = [m["target"] for m in mappings if m["target"] not in pk_targets]
+    if tgt.dialect == "mysql":
+        if not update_cols:
+            first = q(pk_targets[0])
+            return f"{base} ON DUPLICATE KEY UPDATE {first} = {first}"
+        assigns = ", ".join(f"{q(c)} = VALUES({q(c)})" for c in update_cols)
+        return f"{base} ON DUPLICATE KEY UPDATE {assigns}"
+    conflict = ", ".join(q(c) for c in pk_targets)
+    if not update_cols:
+        return f"{base} ON CONFLICT ({conflict}) DO NOTHING"
+    assigns = ", ".join(f"{q(c)} = EXCLUDED.{q(c)}" for c in update_cols)
+    return f"{base} ON CONFLICT ({conflict}) DO UPDATE SET {assigns}"
+
+
 def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None = None,
             batch_size: int = BATCH_SIZE, dry_run: bool = False,
-            replace: bool = False) -> dict:
+            replace: bool = False, upsert: bool = False) -> dict:
     """Execute a plan. With dry_run=True, convert and validate every row
     and report what would be written, but write nothing to the target;
     a dry run also works with no target connection at all (schema-file
@@ -261,8 +292,20 @@ def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None 
     deleted) before copying, in the same transaction as the inserts, so
     re-running a migration yields the same final state instead of
     appending duplicates. Combined with dry_run=True, replace only
-    reports how many existing rows would be cleared.
+    reports how many existing rows would be cleared. With upsert=True,
+    each row is inserted or updated by primary key (the plan's target
+    table must declare one); rows already in the target whose keys are
+    absent from the source are preserved, and validation checksums
+    cover exactly the rows this migration is responsible for. A dry
+    run with upsert reports how many rows would be inserted vs updated
+    when the target can be read. replace and upsert are mutually
+    exclusive: one clears the table, the other merges into it.
     """
+    if replace and upsert:
+        raise MigrationError(
+            "--replace and --upsert cannot be combined: --replace clears "
+            "each target table before copying, --upsert merges into the "
+            "rows already there. Pick one.")
     src_str = source_conn or plan["source"]["connection"]
     tgt_str = target_conn or plan["target"].get("connection")
     report = {
@@ -271,6 +314,7 @@ def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None 
         "plan_mode": plan.get("mode"),
         "dry_run": dry_run,
         "replace": replace,
+        "upsert": upsert,
         "tables": [],
     }
 
@@ -281,7 +325,7 @@ def migrate(plan: dict, source_conn: str | None = None, target_conn: str | None 
             tgt = stack.enter_context(Database(tgt_str))
         for table_plan in plan["tables"]:
             report["tables"].append(
-                _migrate_table(src, tgt, table_plan, batch_size, dry_run, replace))
+                _migrate_table(src, tgt, table_plan, batch_size, dry_run, replace, upsert))
     return report
 
 
@@ -295,13 +339,40 @@ def _target_row_count(tgt: Database | None, table: str) -> int | None:
 
 def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
                    batch_size: int, dry_run: bool = False,
-                   replace: bool = False) -> dict:
+                   replace: bool = False, upsert: bool = False) -> dict:
     src_table = table_plan["source_table"]
     tgt_table = table_plan["target_table"]
     mappings = table_plan["columns"]
     tgt_columns = table_plan["target_columns"]
     tgt_meta = {c["name"]: c for c in tgt_columns}
     families = [type_family(tgt_meta[m["target"]]["type"]) for m in mappings]
+
+    pk_targets = [m["target"] for m in mappings if tgt_meta[m["target"]].get("pk")]
+    pk_indexes = [i for i, m in enumerate(mappings) if m["target"] in pk_targets]
+    if upsert and not pk_targets:
+        raise MigrationError(
+            f"--upsert needs a primary key to merge on, but the plan's "
+            f"target table {tgt_table!r} declares none. Rebuild the plan "
+            f"against a target with a primary key, or use a plain "
+            f"migration / --replace instead.")
+
+    def pk_key(row) -> tuple:
+        # Canonical spellings, so a key read back from the target (int,
+        # Decimal, bytes for BIT, ...) matches the converted source row.
+        return tuple(_canonical(row[i], families[i]) for i in pk_indexes)
+
+    existing_pk_keys: set[tuple] | None = None
+    if upsert:
+        if tgt is None:
+            existing_pk_keys = None  # schema-file dry run: target unreadable
+        elif tgt_table not in tgt.list_tables():
+            existing_pk_keys = set()  # table will be created empty
+        else:
+            pk_cols = ", ".join(tgt.quote(c) for c in pk_targets)
+            existing_pk_keys = {
+                tuple(_canonical(v, families[i]) for v, i in zip(r, pk_indexes))
+                for r in tgt.query(f"SELECT {pk_cols} FROM {tgt.quote(tgt_table)}")
+            }
 
     rows_would_clear = _target_row_count(tgt, tgt_table) if replace else None
     rows_cleared = 0
@@ -328,9 +399,12 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
     src_cols = ", ".join(src.quote(m["source"]) for m in mappings)
     insert_sql = None
     if not dry_run:
-        tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
-        placeholders = ", ".join([tgt.placeholder] * len(mappings))
-        insert_sql = f"INSERT INTO {tgt.quote(tgt_table)} ({tgt_cols}) VALUES ({placeholders})"
+        if upsert:
+            insert_sql = _upsert_sql(tgt, tgt_table, mappings, pk_targets)
+        else:
+            tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
+            placeholders = ", ".join([tgt.placeholder] * len(mappings))
+            insert_sql = f"INSERT INTO {tgt.quote(tgt_table)} ({tgt_cols}) VALUES ({placeholders})"
 
     rows_read = rows_written = 0
     rejects: list[dict] = []
@@ -365,6 +439,10 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
                     meta = tgt_meta[m["target"]]
                     if converted[i] is None and meta.get("nullable") is False:
                         raise TransformError(f"column {m['target']} must not be NULL")
+                    if upsert and converted[i] is None and i in pk_indexes:
+                        raise TransformError(
+                            f"primary key column {m['target']} must not be NULL "
+                            f"for --upsert")
             except TransformError as exc:
                 if len(rejects) < MAX_STORED_REJECTS:
                     rejects.append({"source_row": list(raw), "reason": str(exc)})
@@ -388,13 +466,20 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
                 except Exception:
                     pass
                 if kind == "integrity":
+                    if upsert:
+                        hint = ("Primary-key conflicts are merged by "
+                                "--upsert, so check the target's other "
+                                "unique constraints against the plan.")
+                    else:
+                        hint = ("If rows already there conflict with this "
+                                "migration, re-run with --replace to clear "
+                                "the target table first, or with --upsert "
+                                "to merge by primary key; otherwise check "
+                                "the target constraints against the plan.")
                     raise MigrationError(
                         f"target table {tgt_table!r} rejected the data "
                         f"({exc}). Nothing was committed for this table. "
-                        f"If rows already there conflict with this migration, "
-                        f"re-run with --replace to clear the target table "
-                        f"first; otherwise check the target constraints "
-                        f"against the plan."
+                        f"{hint}"
                     ) from exc
                 if kind == "data":
                     raise MigrationError(
@@ -416,22 +501,44 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
                 ) from exc
             rows_written += len(out_batch)
 
-    expected_checksum = checksum_rows(accepted_rows, families)
+    # With --upsert, duplicate primary keys in the source merge last-wins
+    # (the upsert statement applies them in order), so the rows this
+    # migration is responsible for are the deduplicated set.
+    if upsert:
+        final_by_pk: dict[tuple, tuple] = {}
+        for row in accepted_rows:
+            final_by_pk[pk_key(row)] = row
+        responsible_rows = list(final_by_pk.values())
+    else:
+        final_by_pk = {}
+        responsible_rows = accepted_rows
+
+    def insert_update_counts():
+        if existing_pk_keys is None:
+            return None, None
+        updated = sum(1 for k in final_by_pk if k in existing_pk_keys)
+        return len(final_by_pk) - updated, updated
+
+    expected_checksum = checksum_rows(responsible_rows, families)
     if dry_run:
         # Nothing was written: validate the would-be result only.
         null_counts = {}
         for i, m in enumerate(mappings):
-            null_counts[m["target"]] = sum(1 for r in accepted_rows if r[i] is None)
+            null_counts[m["target"]] = sum(1 for r in responsible_rows if r[i] is None)
+        would_insert, would_update = insert_update_counts() if upsert else (None, None)
         return {
             "source_table": src_table,
             "target_table": tgt_table,
             "dry_run": True,
             "replace": replace,
+            "upsert": upsert,
             "rows_cleared": 0,
             "rows_would_clear": rows_would_clear if replace else 0,
             "rows_read": rows_read,
             "rows_written": 0,
-            "rows_would_write": len(accepted_rows),
+            "rows_would_write": len(responsible_rows),
+            "rows_would_insert": would_insert,
+            "rows_would_update": would_update,
             "rows_rejected": rows_read - len(accepted_rows),
             "rejects": rejects,
             "target_row_count": None,
@@ -444,31 +551,44 @@ def _migrate_table(src: Database, tgt: Database | None, table_plan: dict,
     tgt.commit()
 
     # Validation: read the target back and compare counts + checksum.
+    # With --upsert the comparison covers exactly the rows this migration
+    # is responsible for; target rows with other keys are preserved and
+    # reported separately instead of breaking the checksum.
     tgt_cols = ", ".join(tgt.quote(m["target"]) for m in mappings)
     target_rows = tgt.query(f"SELECT {tgt_cols} FROM {tgt.quote(tgt_table)}")
-    actual_checksum = checksum_rows(target_rows, families)
+    if upsert:
+        actual_rows = [r for r in target_rows if pk_key(r) in final_by_pk]
+    else:
+        actual_rows = target_rows
+    actual_checksum = checksum_rows(actual_rows, families)
 
     null_counts = {}
     for i, m in enumerate(mappings):
-        null_counts[m["target"]] = sum(1 for r in target_rows if r[i] is None)
+        null_counts[m["target"]] = sum(1 for r in actual_rows if r[i] is None)
 
+    rows_inserted, rows_updated = insert_update_counts() if upsert else (None, None)
     return {
         "source_table": src_table,
         "target_table": tgt_table,
         "dry_run": False,
         "replace": replace,
+        "upsert": upsert,
         "rows_cleared": rows_cleared,
         "rows_would_clear": rows_cleared,
         "rows_read": rows_read,
         "rows_written": rows_written,
         "rows_would_write": rows_written,
+        "rows_inserted": rows_inserted,
+        "rows_updated": rows_updated,
+        "rows_preserved": len(target_rows) - len(actual_rows) if upsert else 0,
         "rows_rejected": rows_read - rows_written,
         "rejects": rejects,
         "target_row_count": len(target_rows),
         "target_null_counts": null_counts,
         "checksum_expected": expected_checksum,
         "checksum_actual": actual_checksum,
-        "checksum_match": expected_checksum == actual_checksum,
+        "checksum_match": expected_checksum == actual_checksum
+        and len(actual_rows) == len(responsible_rows),
     }
 
 
@@ -492,6 +612,14 @@ def format_report(report: dict) -> list[str]:
                     lines.append("  --replace: target table does not exist yet, nothing to clear")
                 else:
                     lines.append(f"  --replace: would clear {would_clear} existing target rows")
+            if t.get("upsert"):
+                if t.get("rows_would_insert") is None:
+                    lines.append("  --upsert: target not readable, insert/update split unknown")
+                else:
+                    lines.append(
+                        f"  --upsert: would insert {t['rows_would_insert']}, "
+                        f"update {t['rows_would_update']} by primary key; "
+                        f"other target rows preserved")
             for r in t["rejects"]:
                 lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
             nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())
@@ -511,6 +639,11 @@ def format_report(report: dict) -> list[str]:
         )
         if t.get("replace"):
             lines.append(f"  --replace: cleared {t['rows_cleared']} existing target rows first")
+        if t.get("upsert"):
+            lines.append(
+                f"  --upsert: inserted {t['rows_inserted']}, updated "
+                f"{t['rows_updated']} by primary key, preserved "
+                f"{t['rows_preserved']} other target rows")
         for r in t["rejects"]:
             lines.append(f"  REJECT {r['source_row']}: {r['reason']}")
         nulls = ", ".join(f"{k}={v}" for k, v in t["target_null_counts"].items())

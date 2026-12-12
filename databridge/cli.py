@@ -2,7 +2,7 @@
 
     python -m databridge inspect <connection>
     python -m databridge plan --from <connection> --to <connection|schema.json>
-    python -m databridge migrate --plan plan.json [--dry-run] [--replace]
+    python -m databridge migrate --plan plan.json [--dry-run] [--replace|--upsert]
 """
 
 from __future__ import annotations
@@ -114,7 +114,8 @@ def cmd_migrate(args) -> int:
         print("Plan was built against a schema file; pass --to <target connection>.", file=sys.stderr)
         return 2
     report = migrate(plan, source_conn=args.from_conn, target_conn=args.to_conn,
-                     dry_run=args.dry_run, replace=args.replace)
+                     dry_run=args.dry_run, replace=args.replace,
+                     upsert=args.upsert)
     for line in format_report(report):
         print(line)
     if args.report:
@@ -158,11 +159,18 @@ def main(argv=None) -> int:
                    help="convert and validate every row and report what would be "
                         "written, without writing to the target (exit 1 if any "
                         "row would be rejected)")
-    p.add_argument("--replace", action="store_true",
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--replace", action="store_true",
                    help="clear each target table before copying, so re-running "
                         "a migration is idempotent instead of appending "
                         "duplicates (with --dry-run, only reports how many "
                         "existing rows would be cleared)")
+    mode.add_argument("--upsert", action="store_true",
+                   help="insert rows or update them by primary key when the "
+                        "key already exists in the target, preserving "
+                        "target rows whose keys are not in the source "
+                        "(with --dry-run, reports how many rows would be "
+                        "inserted vs updated)")
     p.set_defaults(func=cmd_migrate)
 
     args = parser.parse_args(argv)
