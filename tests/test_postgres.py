@@ -232,6 +232,46 @@ def test_pg_dry_run_and_replace():
         _drop_db(base, "databridge_test_tgt")
 
 
+def test_pg_upsert_merges_and_preserves():
+    base = _base_dsn()
+    if base is None:
+        return
+    src = _fresh_db(base, "databridge_test_src")
+    tgt = _fresh_db(base, "databridge_test_tgt")
+    try:
+        _make_source(src)
+        _make_target(tgt)
+        plan = _plan(src, tgt)
+        migrate(plan)
+        assert _query(tgt, "SELECT COUNT(*) FROM users")[0][0] == 11
+
+        # A target-only row must survive; a changed source row must update.
+        _exec(tgt, "INSERT INTO users (id, full_name) VALUES (999, 'Target Only')")
+        _exec(src, "UPDATE users SET full_name = 'Alice Updated' WHERE id = 1")
+
+        dry = migrate(plan, dry_run=True, upsert=True)
+        by_table = {t["target_table"]: t for t in dry["tables"]}
+        assert by_table["users"]["rows_would_update"] == 11
+        assert by_table["users"]["rows_would_insert"] == 0
+        assert _query(tgt, "SELECT full_name FROM users WHERE id = 1")[0][0] != "Alice Updated"
+
+        merged = migrate(plan, upsert=True)
+        by_table = {t["target_table"]: t for t in merged["tables"]}
+        assert by_table["users"]["rows_updated"] == 11
+        assert by_table["users"]["rows_inserted"] == 0
+        assert by_table["users"]["rows_preserved"] == 1
+        assert by_table["users"]["checksum_match"] is True
+        # Composite primary keys merge too.
+        assert by_table["order_items"]["rows_updated"] == 3
+        assert by_table["order_items"]["checksum_match"] is True
+        assert _query(tgt, "SELECT full_name FROM users WHERE id = 1")[0][0] == "Alice Updated"
+        assert _query(tgt, "SELECT full_name FROM users WHERE id = 999")[0][0] == "Target Only"
+        assert _query(tgt, "SELECT COUNT(*) FROM users")[0][0] == 12
+    finally:
+        _drop_db(base, "databridge_test_src")
+        _drop_db(base, "databridge_test_tgt")
+
+
 def test_pg_replace_is_atomic_on_failure():
     """A CHECK violation mid-replace must leave the previous target
     contents intact (DELETE and inserts share one transaction)."""
@@ -402,6 +442,8 @@ if __name__ == "__main__":
     print("PASS test_pg_end_to_end")
     test_pg_dry_run_and_replace()
     print("PASS test_pg_dry_run_and_replace")
+    test_pg_upsert_merges_and_preserves()
+    print("PASS test_pg_upsert_merges_and_preserves")
     test_pg_replace_is_atomic_on_failure()
     print("PASS test_pg_replace_is_atomic_on_failure")
     test_sqlite_to_pg_and_pg_to_sqlite()
