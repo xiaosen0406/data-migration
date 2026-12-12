@@ -27,6 +27,30 @@ cents of mapping, and the transfer itself is free.
   server (MariaDB 10.11 and MySQL 8.0.46 locally, MySQL 8 in CI) — see
   *Tests*.
 
+## Demo
+
+![DataBridge 60-second demo](docs/databridge-demo.png)
+
+A real run against the bundled demo databases (SQLite shown; the same
+pipeline is verified against PostgreSQL 16 and MySQL 8 on real servers):
+
+```bash
+python demo/make_demo_db.py
+python -m databridge plan --from sqlite:///demo/source.db --to sqlite:///demo/target.db --out demo/plan.json
+python -m databridge migrate --plan demo/plan.json
+# after the source changes:
+python -m databridge migrate --plan demo/plan.json --upsert --dry-run
+python -m databridge migrate --plan demo/plan.json --upsert
+```
+
+What to notice: messy source columns (`e_mail`, `user_age`, mixed date
+formats, `yes/Y/true` booleans) map to a clean typed schema; dirty rows are
+rejected with a named reason instead of being silently dropped; every table
+ends with an expected-vs-actual SHA-256 checksum; `--upsert --dry-run`
+previews the insert/update split before anything is written. The AI mapping
+for this schema estimates **$0.0020 one-time** (grok-build-0.1 rates) and the
+data itself moves locally for $0 — cost scales with schema size, not rows.
+
 ## Quickstart (60 seconds)
 
 Requires Python 3.10+. No dependencies for SQLite; MySQL/PostgreSQL need
@@ -55,6 +79,10 @@ python -m databridge migrate --plan demo/plan.json --dry-run
 # Safe re-run: clear each target table first, so running migrate twice
 # lands on the same state instead of appending duplicates.
 python -m databridge migrate --plan demo/plan.json --replace
+
+# Merge re-run: insert new rows, update existing ones by primary key,
+# and leave target rows whose keys are not in the source untouched.
+python -m databridge migrate --plan demo/plan.json --upsert
 ```
 
 Real output (rule-based mode; set `XAI_API_KEY` for Grok mode — same plan
@@ -192,6 +220,17 @@ inspect  ->  plan  ->  migrate
   re-run into a target that already holds the migrated rows fails
   cleanly (exit 2, target unchanged) with a message pointing at
   `--replace` — no driver traceback, no half-written target.
+  `--upsert` merges instead of clearing: rows are inserted or updated
+  by primary key (`ON CONFLICT ... DO UPDATE` on SQLite/PostgreSQL,
+  `ON DUPLICATE KEY UPDATE` on MySQL/MariaDB), target rows whose keys
+  are not in the source are preserved, and the validation checksum
+  covers exactly the rows the migration is responsible for. The
+  report counts inserted vs updated vs preserved rows; combined
+  `--dry-run --upsert` reports the would-insert/would-update split
+  without writing. `--upsert` requires the plan's target table to
+  declare a primary key, rejects NULL key values per row, and merges
+  duplicate source keys last-wins. `--replace` and `--upsert` cannot
+  be combined.
 
 Everything runs on Python's DB-API 2.0, so each database is one small
 dialect branch (`databridge/connectors.py`), not a new code path.
@@ -236,6 +275,10 @@ exit codes (1 with rejects, 0 when clean). Three more cover
 collision and leaves the target untouched, `--replace` restores the
 first run's exact state (checksum included), and
 `--dry-run --replace` reports would-clear counts without deleting.
+Seven more cover `--upsert` (`tests/test_upsert.py`): insert/update/
+preserve counts, idempotent re-runs, the dry-run insert/update split,
+duplicate source keys merging last-wins, NULL keys rejected per row,
+and clean errors for keyless targets and `--replace --upsert`.
 GitHub Actions runs the
 suite plus the full demo on Python 3.10 and 3.12 (`.github/workflows/test.yml`).
 All passing.
@@ -264,7 +307,7 @@ MySQL has the same treatment — seven integration tests against a **real
 server**:
 
 ```bash
-pip install pymysql
+pip install "pymysql[rsa]"
 DATABRIDGE_TEST_MYSQL_DSN=mysql://root:root@127.0.0.1:3306/mysql \
     python tests/test_mysql.py
 ```
@@ -298,7 +341,8 @@ MariaDB-only testing could not see).
 - Incremental sync with `updated_at` watermarks (only move changed rows)
 - Scheduled migrations and schema-drift alerts (re-plan when a schema changes)
 - Web UI for reviewing and editing mapping plans
-- Upsert mode (merge by primary key instead of full-table replace)
+- Delete propagation for `--upsert` (remove target rows whose keys
+  disappeared from the source, opt-in)
 
 ## Limitations (honest list)
 
@@ -327,9 +371,13 @@ MariaDB-only testing could not see).
   by tests yet.
 - Re-running a migration into a populated target fails (primary-key
   collision) unless you pass `--replace` (clear-then-copy,
-  idempotent). `--replace` clears whole tables;
-  row-level upsert/merge is still on the roadmap. The clear-and-copy
-  transaction is verified on SQLite, PostgreSQL, and MySQL (InnoDB).
+  idempotent) or `--upsert` (merge by primary key, preserving
+  target-only rows). `--upsert` merges on the primary key only —
+  conflicts on other unique constraints still fail the table cleanly,
+  and rows deleted from the source are not deleted from the target.
+  The clear-and-copy transaction is verified on SQLite, PostgreSQL,
+  and MySQL (InnoDB); `--upsert` is verified on SQLite, PostgreSQL
+  16, and MySQL 8.4 (including composite primary keys).
 - Foreign keys, indexes beyond primary keys, and views are not migrated yet.
 
 ## 中文简介
@@ -342,9 +390,9 @@ MVP：SQLite 全流程可运行并有测试，PostgreSQL 已在真实 PostgreSQL
 服务器上端到端验证（PG→PG、SQLite→PG、PG→SQLite，含 --dry-run 与
 --replace 的事务原子性，CI 里也有真 PG 服务跑集成测试）；MySQL 同样已
 用真服务器验证（本地 MariaDB 10.11、CI 里 MySQL 8：MySQL→MySQL、
-SQLite→MySQL、MySQL→SQLite，含 --dry-run、--replace 原子性、复合主键
+SQLite→MySQL、MySQL→SQLite，含 --dry-run、--replace 原子性、--upsert 按主键合并、复合主键
 与 TEXT 主键，修了视图误报、BOOLEAN 被当整数、BIT 无法转换、TEXT 主键
-建不了表四个真 bug）。无 API Key 时自动用规则引擎离线完成映射。
+建不了表、MySQL 8 的 CHECK 约束报错漏堆栈五个真 bug）。无 API Key 时自动用规则引擎离线完成映射。
 
 ## License
 
